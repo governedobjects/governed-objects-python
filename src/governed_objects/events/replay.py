@@ -78,14 +78,12 @@ class EventReplayer:
         reducer = self._extensions.reducer_for(stored.type)
         if reducer is None:
             raise ReplayRefused()
-        if not events:
-            return stored
-
         type_version = stored.type_version
 
+        # The first accepted event must establish state (EVT-BASELINE-001).
         state = reducer.reduce(None, events[0])
         if state is None:
-            return stored.model_copy(update={"type_version": type_version})
+            raise ReplayRefused()
         self._check_result(stored, state)
 
         version = events[0].object_version
@@ -103,8 +101,10 @@ class EventReplayer:
             )
             version = event.object_version
             result = reducer.reduce(current_obj, event)
+            # An accepted event that yields no state cannot be skipped: the
+            # result would carry its version without its effect.
             if result is None:
-                continue
+                raise ReplayRefused()
             self._check_result(stored, result)
             current_state = result.state
             data = result.data
@@ -138,6 +138,9 @@ class EventReplayer:
         if not self.check_type_version_supported(stored):
             raise ReplayRefused()
         events = self._accepted_events(stored.id, allow_legacy)
+        # Without history there is nothing to reconstruct from.
+        if not events:
+            raise ReplayRefused()
         # Preflight the whole selection before invoking any reducer or edge fold.
         for event in events:
             if (event.object_id, event.object_type, event.type_version) != (
@@ -179,31 +182,28 @@ class EventReplayer:
         event: GovernanceEvent,
         rel_index: dict[tuple[str, str], Relationship],
     ) -> None:
+        # Relationship history is replayed as recorded: a repeated addition or
+        # an absent removal is refused, never repaired (REL-COMPAT-001).
         if event.action == "create":
-            for rel_data in event.details.get("relationships", []):
-                rel = canonical_relationship(
-                    rel_data.get("source_id", object_id),
-                    rel_data["relation"],
-                    rel_data["target_id"],
-                    target_type=rel_data.get("target_type"),
-                )
-                rel_index[(rel.relation, rel.target_id)] = rel
+            added = event.details.get("relationships", [])
+        elif event.action == "add_relationship":
+            added = [event.details]
+        else:
+            if event.action == "remove_relationship":
+                key = (event.details["relation"], event.details["target_id"])
+                if rel_index.pop(key, None) is None:
+                    raise ReplayRefused()
             return
-
-        if event.action == "add_relationship":
-            details = event.details
+        for rel_data in added:
             rel = canonical_relationship(
-                object_id,
-                details["relation"],
-                details["target_id"],
-                target_type=details.get("target_type"),
+                rel_data.get("source_id", object_id),
+                rel_data["relation"],
+                rel_data["target_id"],
+                target_type=rel_data.get("target_type"),
             )
+            if (rel.relation, rel.target_id) in rel_index:
+                raise ReplayRefused()
             rel_index[(rel.relation, rel.target_id)] = rel
-            return
-
-        if event.action == "remove_relationship":
-            details = event.details
-            rel_index.pop((details["relation"], details["target_id"]), None)
 
     def check_type_version_supported(self, obj: GovernedObject) -> bool:
         return bound_type_definition(self._types, obj) is not None

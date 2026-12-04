@@ -98,9 +98,18 @@ def build_type_definition(
         lifecycle = portable["lifecycle"]
         state_names = list(lifecycle["states"])
         permitted = {(a, b) for a, b in lifecycle["transitions"]}
+        if not state_names:
+            raise PortableTypeError("lifecycle declares no states")
+        # Absent or empty means the first declared state.
+        initial = lifecycle.get("initial")
+        if initial is None or initial == "":
+            initial = state_names[0]
+        elif initial not in state_names:
+            raise PortableTypeError(f"initial state {initial!r} is not a declared state")
     else:
         state_names = [NO_LIFECYCLE_STATE]
         permitted = set()
+        initial = NO_LIFECYCLE_STATE
 
     def _action_def(requirement_key: str) -> ActionDef:
         """An empty requirement list denies, unless ``requirement_key`` is
@@ -146,7 +155,7 @@ def build_type_definition(
         actions=native_actions,
         read_requires=list(requirements["read"]),
         read_open="read" in open_keys,
-        initial_state=state_names[0],
+        initial_state=initial,
         extra={PORTABLE_TYPE_KEY: dict(portable)},
     )
 

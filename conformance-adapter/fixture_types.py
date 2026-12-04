@@ -118,6 +118,7 @@ def legacy_definition(type_id: str, spec: dict[str, Any]) -> ObjectTypeDefinitio
         actions=actions,
         initial_state=lifecycle.get("initial") or lifecycle["states"][0],
         read_requires=[cap["read"]],
+        extra={"relationship_types": spec["relationship_types"]} if "relationship_types" in spec else {},
     )
 
 
@@ -135,7 +136,8 @@ def portable_description(type_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         "type_identity": type_id,
         "type_version": spec["version"],
         "state_fields": dict(spec["fields"]),
-        "lifecycle": {"states": list(lc["states"]), "transitions": [list(t) for t in lc["transitions"]]},
+        "lifecycle": {"states": list(lc["states"]), "transitions": [list(t) for t in lc["transitions"]],
+                      "initial": lc.get("initial")},
         "relationship_types": list(spec.get("relationship_types", [])),
         "actions": actions,
     }

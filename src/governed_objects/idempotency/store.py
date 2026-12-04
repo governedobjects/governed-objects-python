@@ -13,6 +13,7 @@ from typing import Any
 from governed_objects.domain.command import Command
 from governed_objects.domain.command_context import CommandContext
 from governed_objects.domain.models import Actor, CommandResult, Decision
+from governed_objects.observations.validation import is_json_value
 from governed_objects.persistence.sqlite import SQLiteStore, _connection_locked
 
 
@@ -24,7 +25,8 @@ class Receipt:
 
 def request_fingerprint(command: Command, actor: Actor, context: CommandContext) -> str | None:
     """Canonical hash of everything a receipt is bound to, or None when the
-    payload has no canonical JSON form."""
+    payload is not JSON-native: encoding would let distinct values, such as the
+    keys ``1`` and ``"1"``, share a hash."""
     request = {
         "object_id": command.object_id,
         "actor_id": actor.id,
@@ -35,7 +37,12 @@ def request_fingerprint(command: Command, actor: Actor, context: CommandContext)
         "object_type": command.object_type,
         "payload": command.payload,
     }
+    # Only when set, so an unconditional request hashes as it did before.
+    if context.expected_version is not None:
+        request["expected_version"] = context.expected_version
     try:
+        if not is_json_value(command.payload, set()):
+            return None
         encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         return None

@@ -9,7 +9,8 @@ from typing import Protocol
 from governed_objects.applications.registry import ApplicationDefinition
 from governed_objects.delegation.mandate import DelegatedMandate, MandateStatus
 from governed_objects.delegation.resolver import ResolvedMandateAuthority
-from governed_objects.delegation.scope import scope_allows
+from governed_objects.delegation.scope import MandateScope, scope_allows
+from governed_objects.delegation.validator import scope_within
 from governed_objects.domain.clock import Clock, SystemClock
 from governed_objects.domain.models import Actor, Decision, GovernedObject
 from governed_objects.persistence.sqlite import SQLiteStore
@@ -90,7 +91,11 @@ class CapabilityPolicyEvaluator:
         mandate: DelegatedMandate | None = None,
         resolved_mandate: ResolvedMandateAuthority | None = None,
         purpose: str | None = None,
+        delegated_scope: MandateScope | None = None,
     ) -> PolicyDecision:
+        """``delegated_scope`` is the scope declared by a child mandate being
+        created under the acting mandate: that create has no existing target,
+        so a scoped mandate bounds it by what the child declares."""
         required = (
             required_capabilities
             if required_capabilities is not None
@@ -127,8 +132,7 @@ class CapabilityPolicyEvaluator:
                                       deny_reason=DenyReason.MANDATE_INVALID)
 
         for constraint in actor.constraints:
-            handler = self._constraint_handlers.get(constraint)
-            if handler is None or handler(actor, action, obj, type_def) is not True:
+            if not self._satisfies(constraint, actor, action, obj, type_def):
                 return PolicyDecision(
                     Decision.DENY,
                     f"actor constraint violated: {constraint}",
@@ -150,7 +154,8 @@ class CapabilityPolicyEvaluator:
 
         if mandate is not None or resolved_mandate is not None:
             mandate_deny = self._evaluate_mandate(
-                actor, mandate, resolved_mandate, required, purpose, obj, open_action=open_action
+                actor, action, type_def, mandate, resolved_mandate, required, purpose, obj,
+                open_action=open_action, delegated_scope=delegated_scope,
             )
             if mandate_deny is not None:
                 return mandate_deny
@@ -174,9 +179,19 @@ class CapabilityPolicyEvaluator:
             actor_decision.missing_capabilities,
         )
 
+    def _satisfies(
+        self, constraint: str, actor: Actor, action: str, obj: GovernedObject | None,
+        type_def: ObjectTypeDefinition,
+    ) -> bool:
+        """A constraint without a configured handler is never satisfied."""
+        handler = self._constraint_handlers.get(constraint)
+        return handler is not None and handler(actor, action, obj, type_def) is True
+
     def _evaluate_mandate(
         self,
         actor: Actor,
+        action: str,
+        type_def: ObjectTypeDefinition,
         mandate: DelegatedMandate | None,
         resolved: ResolvedMandateAuthority | None,
         required: list[str],
@@ -184,6 +199,7 @@ class CapabilityPolicyEvaluator:
         obj: GovernedObject | None,
         *,
         open_action: bool = False,
+        delegated_scope: MandateScope | None = None,
     ) -> PolicyDecision | None:
         authority = resolved
         if authority is None:
@@ -244,7 +260,13 @@ class CapabilityPolicyEvaluator:
             return mandate_decision
 
         if not authority.scope.is_empty():
-            if obj is None or self._store is None or not scope_allows(authority.scope, obj, self._store):
+            if self._store is None:
+                in_scope = False
+            elif obj is not None:
+                in_scope = scope_allows(authority.scope, obj, self._store)
+            else:
+                in_scope = delegated_scope is not None and scope_within(delegated_scope, authority.scope, self._store)
+            if not in_scope:
                 return PolicyDecision(
                     Decision.DENY,
                     "mandate scope mismatch",
@@ -253,6 +275,18 @@ class CapabilityPolicyEvaluator:
                     required,
                     deny_reason=DenyReason.MANDATE_SCOPE_MISMATCH,
                 )
+        # Delegating never lifts a constraint on a principal (DEL-NARROW-001).
+        for principal in authority.principals:
+            for constraint in principal.constraints:
+                if not self._satisfies(constraint, principal, action, obj, type_def):
+                    return PolicyDecision(
+                        Decision.DENY,
+                        "mandate principal constraint violated",
+                        required,
+                        [],
+                        required,
+                        deny_reason=DenyReason.CONSTRAINT_VIOLATION,
+                    )
         return None
 
     @staticmethod

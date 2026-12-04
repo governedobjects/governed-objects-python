@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,10 @@ class CreateObject(Command):
         metadata: dict[str, Any] | None = None,
         relationships: list[dict[str, str]] | None = None,
     ) -> None:
+        # A single-pass iterable is read once, here, so that every later reader
+        # of the command sees the same relationships.
+        if isinstance(relationships, Iterable) and not isinstance(relationships, (str, bytes, Mapping, list)):
+            relationships = list(relationships)
         object.__setattr__(self, "action", "create")
         object.__setattr__(self, "object_id", object_id)
         object.__setattr__(self, "object_type", object_type)

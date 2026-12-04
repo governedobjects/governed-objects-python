@@ -11,7 +11,7 @@ from governed_objects.delegation.mandate import DelegatedMandate, MandateStatus
 from governed_objects.delegation.materializer import materialize_mandate
 from governed_objects.delegation.scope import EffectiveScope, MandateScope
 from governed_objects.domain.clock import Clock, SystemClock
-from governed_objects.domain.models import GovernedObject
+from governed_objects.domain.models import Actor, GovernedObject
 from governed_objects.persistence.sqlite import SQLiteStore
 from governed_objects.policy.reasons import DenyReason
 
@@ -34,6 +34,9 @@ class ResolvedMandateAuthority:
     parent_mandate_ids: tuple[str, ...]
     ancestor_ineffective_reason: DenyReason | None = None
     purpose_restricted: bool = False
+    # The current local record of every principal in the chain, this mandate's
+    # first. Their constraints bound every use of the mandate.
+    principals: tuple[Actor, ...] = ()
 
     def is_effective_at(self, when: datetime) -> tuple[bool, DenyReason | None]:
         if self.ancestor_ineffective_reason is not None:
@@ -72,13 +75,13 @@ class MandateResolver:
         clock: Clock | None = None,
         validate_binding=None,
         scope_decoder=None,
-        principal_capabilities=None,
+        principal_source=None,
     ) -> None:
         self._store = store
         self._clock = clock or SystemClock()
         self._validate_binding = validate_binding
         self._scope_decoder = scope_decoder
-        self._principal_capabilities = principal_capabilities
+        self._principal_source = principal_source
 
     def get_object(self, mandate_id: str) -> GovernedObject | None:
         if self._validate_binding is None:
@@ -143,11 +146,12 @@ class MandateResolver:
 
         # No broader than any mandate in the chain, nor than what each of their
         # principals holds now (DEL-NARROW-001).
-        if self._principal_capabilities is None:
+        if self._principal_source is None:
             raise ValueError('delegation configuration unavailable')
+        principals = tuple(self._principal_source(bound.principal_id) for bound in bounds)
         effective_caps = mandate.capabilities
-        for bound in bounds:
-            effective_caps &= bound.capabilities & self._principal_capabilities(bound.principal_id)
+        for bound, principal in zip(bounds, principals):
+            effective_caps &= bound.capabilities & frozenset(principal.capabilities)
         effective_scope = EffectiveScope(tuple(bound.scope for bound in bounds))
         purpose_bounds = [bound.purposes for bound in bounds if bound.purposes]
         effective_purposes = frozenset.intersection(*purpose_bounds) if purpose_bounds else frozenset()
@@ -172,6 +176,7 @@ class MandateResolver:
             parent_mandate_ids=tuple(parent_ids),
             ancestor_ineffective_reason=ancestor_reason,
             purpose_restricted=bool(purpose_bounds),
+            principals=principals,
         )
 
 

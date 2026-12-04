@@ -308,6 +308,8 @@ class InterchangeImporter:
         self._check_declarations(bundle)
         if not bundle.objects:
             raise ImportRefused(MALFORMED_ARTIFACT, "bundle contains no objects")
+        for obj in bundle.objects:
+            self._check_names(obj)
         identities = [o.canonical_identity for o in bundle.objects]
         for ident in identities:
             if identities.count(ident) > 1:
@@ -388,6 +390,27 @@ class InterchangeImporter:
         if bundle.profiles:
             raise ImportRefused(UNSUPPORTED_SEMANTIC_FEATURE, "profile data is not supported")
 
+    @staticmethod
+    def _check_names(obj: ImportObject) -> None:
+        """Every identity and relationship the bundle would create is named by
+        non-empty strings. The bundle may not have come through the decoder."""
+        ident = obj.canonical_identity
+        if not isinstance(ident, str) or not ident:
+            raise ImportRefused(MALFORMED_ARTIFACT, "canonical identity must be a non-empty string")
+        carried = [(r, None) for r in obj.relationships]
+        for e in obj.history:
+            carried += [(r, e.position) for r in e.baseline_relationships or ()]
+            if e.effect in (EFFECT_RELATIONSHIP_ADD, EFFECT_RELATIONSHIP_REMOVE) or e.relationship is not None:
+                carried.append((e.relationship, e.position))
+        for r, position in carried:
+            if not isinstance(r, ImportRelationship) or any(
+                not isinstance(value, str) or not value for value in r.key()
+            ):
+                raise ImportRefused(
+                    MALFORMED_ARTIFACT, "a relationship requires a non-empty string source, type and target",
+                    ident, position,
+                )
+
     def _portable(self, obj: ImportObject) -> Mapping[str, Any]:
         ident = obj.canonical_identity
         try:
@@ -452,6 +475,7 @@ class InterchangeImporter:
     def _stage(self, obj: ImportObject, notes: list[str]) -> _Staged:
         ident = obj.canonical_identity
         portable = self._portable(obj)
+        type_def = self._types.get(obj.type_identity)
         reference = self._check_governance(obj)
         lc = lifecycle_field(portable)
         actions = portable.get("actions", {})
@@ -479,6 +503,16 @@ class InterchangeImporter:
         for e in obj.history:
             if e.relationship is not None and e.relationship.source != ident:
                 raise ImportRefused(MALFORMED_ARTIFACT, "triple source is not the object", ident, e.position)
+        asserted = [(r, position) for _, rels, position in rel_lists for r in rels] + [
+            (e.relationship, e.position) for e in obj.history if e.relationship is not None
+        ]
+        for r, position in asserted:
+            if not type_def.allows_relationship_type(r.type):
+                raise ImportRefused(
+                    HISTORY_NOT_VALID_FOR_TYPE,
+                    f"relationship type {r.type!r} is not declared by {obj.type_identity}@{obj.type_version}",
+                    ident, position,
+                )
         if any(r.has_evidence for _, rels, _ in rel_lists for r in rels) or any(
             e.relationship is not None and e.relationship.has_evidence for e in obj.history
         ):
@@ -530,6 +564,13 @@ class InterchangeImporter:
                 if e.position != 1:
                     raise ImportRefused(HISTORY_INCONSISTENT, "creation entry after position 1", ident, e.position)
                 state = dict(e.post_image or {})
+                if lc and state.get(lc) != type_def.default_state():
+                    raise ImportRefused(
+                        HISTORY_NOT_VALID_FOR_TYPE,
+                        f"creation in lifecycle state {state.get(lc)!r}; {obj.type_identity}@{obj.type_version} "
+                        f"creates in {type_def.default_state()!r}",
+                        ident, e.position,
+                    )
                 rels = {r.key() for r in e.baseline_relationships or ()}
                 action = "create"
             elif e.effect == EFFECT_STATE_CHANGE:

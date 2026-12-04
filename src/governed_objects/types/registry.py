@@ -19,10 +19,22 @@ class TypeRegistry:
 
     def __init__(self) -> None:
         self._types: dict[str, ObjectTypeDefinition] = {}
+        self._declared: dict[str, ObjectTypeDefinition] = {}
         self._raw: dict[str, dict] = {}
 
     def register(self, type_def: ObjectTypeDefinition) -> None:
-        self._types[type_def.kind] = type_def
+        """Register or replace a definition. A subtype inherits its parent's
+        relationship types whichever of the two is registered first; a
+        registration that would let any subtype widen them changes nothing."""
+        type_def.check_initial_state()
+        declared = {**self._declared, type_def.kind: type_def}
+        resolved = {
+            kind: definition.within_relationship_types(_inherited_relationship_types(kind, declared))
+            for kind, definition in declared.items()
+            if type_def.kind in (kind, *_ancestors(kind, declared))
+        }
+        self._declared = declared
+        self._types.update(resolved)
 
     def get(self, kind: str) -> ObjectTypeDefinition:
         if kind not in self._types:
@@ -79,9 +91,27 @@ class TypeRegistry:
     def load_directory(self, types_dir: Path) -> None:
         paths = sorted(types_dir.glob("*.yaml"))
         self._raw = {p.stem: (yaml.safe_load(p.read_text()) or {}) for p in paths}
-        for path in paths:
-            raw = self._raw[path.stem]
-            self.register(_resolve_type(raw["kind"], self._raw))
+        resolved = [_resolve_type(self._raw[path.stem]["kind"], self._raw) for path in paths]
+        for type_def in resolved:
+            self.register(type_def)
+
+def _ancestors(kind: str, declared: dict[str, ObjectTypeDefinition]) -> list[str]:
+    """Registered ancestors of ``kind``, nearest first."""
+    found: list[str] = []
+    parent = declared[kind].extends
+    while parent in declared and parent != kind and parent not in found:
+        found.append(parent)
+        parent = declared[parent].extends
+    return found
+
+
+def _inherited_relationship_types(kind: str, declared: dict[str, ObjectTypeDefinition]):
+    for ancestor in _ancestors(kind, declared):
+        value = declared[ancestor].declared_relationship_types()
+        if value is not None:
+            return value
+    return None
+
 
 def load_type_definition(path: Path) -> ObjectTypeDefinition:
     raw = yaml.safe_load(path.read_text()) or {}
@@ -124,9 +154,7 @@ def _resolve_type(kind: str, all_raw: dict[str, dict]) -> ObjectTypeDefinition:
     if parent_kind and "version" not in raw:
         type_version = parent.type_version
     extra = {k: v for k, v in raw.items() if k not in consumed}
-    if parent_kind and "relationship_types" not in raw and "relationship_types" in parent.extra:
-        extra["relationship_types"] = parent.extra["relationship_types"]
-    return ObjectTypeDefinition(
+    definition = ObjectTypeDefinition(
         kind=kind,
         type_version=type_version,
         extends=parent_kind,
@@ -140,6 +168,9 @@ def _resolve_type(kind: str, all_raw: dict[str, dict]) -> ObjectTypeDefinition:
         canonical_state_map=canonical_state_map,
         extra=extra,
     )
+    if parent_kind:
+        definition = definition.within_relationship_types(parent.declared_relationship_types())
+    return definition
 
 
 def _find_raw_by_kind(kind: str, all_raw: dict[str, dict]) -> dict:

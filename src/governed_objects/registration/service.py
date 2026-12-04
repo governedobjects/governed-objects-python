@@ -51,6 +51,8 @@ class RegistrationService:
 
     def register_with_binding(self, governed_id: str, object_type: str, binding: ProviderBinding,
                               *, state: str | None = None, context: AdapterContext) -> GovernedObject:
+        if not isinstance(governed_id, str) or not governed_id:
+            raise RegistrationRefused()
         definition = self._types.get(object_type)
         if not definition.type_version or "type_version" not in definition.model_fields_set:
             raise ValueError("registration requires a declared Type Version")

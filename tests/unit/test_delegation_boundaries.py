@@ -64,16 +64,19 @@ def test_service_inherited_omissions_preserve_declarations_and_history(rt):
     issue(runtime, scope=scope,
           purposes=frozenset({'work'}), valid_from=NOW-timedelta(hours=1), valid_until=until)
     before = snapshot(runtime)
-    for omitted, violation in (({'valid_until': until}, 'SCOPE_EXPANSION'), ({'scope': scope}, 'TIME_EXPANSION')):
+    declared = {'scope': scope, 'purposes': frozenset({'work'}), 'valid_from': NOW-timedelta(hours=1),
+                'valid_until': until}
+    for omitted, violation in (('scope', 'SCOPE_EXPANSION'), ('valid_until', 'TIME_EXPANSION'),
+                               ('valid_from', 'TIME_EXPANSION'), ('purposes', 'PURPOSE_EXPANSION')):
         with pytest.raises(MandateValidationError) as error:
-            issue(runtime, 'child', principal=DELEGATE, delegate=WORKER, parent_mandate_id='p', **omitted)
+            issue(runtime, 'child', principal=DELEGATE, delegate=WORKER, parent_mandate_id='p',
+                  **{k: v for k, v in declared.items() if k != omitted})
         assert [v.value for v in error.value.violations] == [violation]
         assert snapshot(runtime) == before
-    issue(runtime, 'child', principal=DELEGATE, delegate=WORKER, parent_mandate_id='p',
-          scope=scope, valid_until=until)
+    issue(runtime, 'child', principal=DELEGATE, delegate=WORKER, parent_mandate_id='p', **declared)
+    # A child already stored without them still inherits both when evaluated.
     child = runtime._store.get('child')
-    assert child.data['purposes'] == []
-    assert child.data['valid_from'] is None
+    runtime._store.save(child.model_copy(update={'data': dict(child.data, purposes=[], valid_from=None)}))
     authority = runtime.mandate_resolver.resolve_authority('child')
     assert authority.purposes == frozenset({'work'})
     assert authority.valid_from == NOW-timedelta(hours=1)

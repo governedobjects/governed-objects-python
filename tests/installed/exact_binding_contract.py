@@ -267,14 +267,16 @@ def compatibility_case(path,mode):
         elif mode=='no-implicit-version':
             # Constructor-default version1 is omitted, not authority for binding1.
             reducer.omit='default'
+        if mode in ('no-history','initial-decline','later-decline'):
+            # History cannot be reconstructed in full, so no image is offered.
+            before=snapshot(rt)
+            for call in (lambda:replayer.reconstruct('signal'),lambda:rt.replay('signal')):
+                reducer.calls.clear();refused(call)
+            assert snapshot(rt)==before
+            return
         result=replayer.reconstruct('signal',allow_legacy=mode=='legacy')
         assert result.type_version==VERSION and result.version==cached.version
-        if mode=='later-decline':
-            assert result.data=={'value':'first'} and len(reducer.calls)==3
-        elif mode in ('no-history','initial-decline'):
-            assert result.model_dump()==cached.model_dump()
-        else:
-            assert result.data=={'value':'accepted'}
+        assert result.data=={'value':'accepted'}
     finally:
         rt._store.close()
 

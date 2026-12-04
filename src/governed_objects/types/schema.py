@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class FieldSchema(BaseModel):
@@ -46,6 +46,17 @@ class ObjectTypeDefinition(BaseModel):
 
     model_config = {"populate_by_name": True}
 
+    @model_validator(mode="after")
+    def _initial_state_is_declared(self) -> ObjectTypeDefinition:
+        self.check_initial_state()
+        return self
+
+    def check_initial_state(self) -> None:
+        """A type that declares states starts in one of them. A type that
+        declares none may still name its initial state."""
+        if self.initial_state is not None and self.states and self.initial_state not in self.states:
+            raise ValueError(f"initial state {self.initial_state!r} of {self.kind!r} is not a declared state")
+
     @property
     def schema(self) -> dict[str, FieldSchema]:
         """Alias for fields — matches YAML key name."""
@@ -79,14 +90,40 @@ class ObjectTypeDefinition(BaseModel):
         """Whether an object of this type may assert ``relation`` (TYPE-VALID-001).
         A non-empty declared list is exhaustive; an empty or absent list allows
         any type. A declaration that is not a list allows none."""
-        portable = self.extra.get("interchange_portable_type")
-        source = self.extra if portable is None else portable
-        declared = source.get("relationship_types")
+        declared = self.declared_relationship_types()
         if declared is None:
             return True
         if not isinstance(declared, (list, tuple)):
             return False
         return not declared or relation in declared
+
+    def declared_relationship_types(self) -> Any:
+        """The declaration as written, or None when there is none."""
+        portable = self.extra.get("interchange_portable_type")
+        return (self.extra if portable is None else portable).get("relationship_types")
+
+    def within_relationship_types(self, limit: Any) -> ObjectTypeDefinition:
+        """This definition as a subtype of a type declaring ``limit``: it
+        inherits a restriction it does not declare, and may not widen one. An
+        absent or empty ``limit`` restricts nothing."""
+        if limit is None or (isinstance(limit, (list, tuple)) and not limit):
+            return self
+        own = self.declared_relationship_types()
+        if own is None:
+            extra = dict(self.extra)
+            inherited = list(limit) if isinstance(limit, (list, tuple)) else limit
+            portable = extra.get("interchange_portable_type")
+            if portable is None:
+                extra["relationship_types"] = inherited
+            else:
+                extra["interchange_portable_type"] = {**portable, "relationship_types": inherited}
+            return self.model_copy(update={"extra": extra})
+        # A declaration that is not a list allows nothing, so it never widens.
+        if isinstance(own, (list, tuple)) and (
+            not isinstance(limit, (list, tuple)) or not own or any(item not in limit for item in own)
+        ):
+            raise ValueError(f"{self.kind!r} widens the relationship types of {self.extends!r}")
+        return self
 
     def transition_target(self, current_state: str, action: str) -> str | None:
         state_def = self.states.get(current_state)

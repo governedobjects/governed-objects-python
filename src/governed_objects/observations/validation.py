@@ -46,7 +46,7 @@ def candidate_image(obj: GovernedObject) -> CandidateImage:
     return CandidateImage(obj.id, obj.type, obj.type_version, obj.state, deepcopy(obj.data))
 
 
-def _json_value(value: Any, active: set[int]) -> bool:
+def is_json_value(value: Any, active: set[int]) -> bool:
     if value is None or type(value) in (str, bool, int):
         return True
     if type(value) is float:
@@ -56,8 +56,8 @@ def _json_value(value: Any, active: set[int]) -> bool:
     active.add(id(value))
     try:
         if type(value) is dict:
-            return all(type(k) is str and _json_value(v, active) for k, v in value.items())
-        return all(_json_value(v, active) for v in value)
+            return all(type(k) is str and is_json_value(v, active) for k, v in value.items())
+        return all(is_json_value(v, active) for v in value)
     finally:
         active.remove(id(value))
 
@@ -90,7 +90,7 @@ def validate_candidate(
             (current is not None and (candidate.identity, candidate.type_identity, candidate.type_version) !=
              (current.identity, current.type_identity, current.type_version))):
             return CandidateVerdict.INVALID
-        if not isinstance(candidate.state, str) or not candidate.state or not _json_value(candidate.data, set()):
+        if not isinstance(candidate.state, str) or not candidate.state or not is_json_value(candidate.data, set()):
             return CandidateVerdict.INVALID
         predicates = {
             "string": lambda v: type(v) is str,

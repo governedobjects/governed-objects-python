@@ -103,14 +103,12 @@ class DelegationValidator:
         if not spec.capabilities.issubset(ceiling.capabilities):
             violations.append(DelegationViolation.CAPABILITY_EXPANSION)
 
-        if not _scope_subset(spec.scope, ceiling.scope, self._store):
+        if not scope_within(spec.scope, ceiling.scope, self._store):
             violations.append(DelegationViolation.SCOPE_EXPANSION)
 
-        if ceiling.purposes:
-            if spec.purposes and not spec.purposes.issubset(ceiling.purposes):
-                violations.append(DelegationViolation.PURPOSE_EXPANSION)
-        elif spec.purposes and parent_mandate is not None:
-            pass
+        # Naming no purpose would be broader than any named set.
+        if ceiling.purposes and (not spec.purposes or not spec.purposes.issubset(ceiling.purposes)):
+            violations.append(DelegationViolation.PURPOSE_EXPANSION)
 
         if not _time_subset(
             spec.valid_from,
@@ -129,16 +127,17 @@ def _time_subset(
     parent_from: datetime | None,
     parent_until: datetime | None,
 ) -> bool:
-    if parent_from is not None and child_from is not None and child_from < parent_from:
+    if parent_from is not None and (child_from is None or child_from < parent_from):
         return False
     if parent_until is not None and (child_until is None or child_until > parent_until):
         return False
     return True
 
 
-def _scope_subset(child: MandateScope, parent: MandateScope, store: SQLiteStore) -> bool:
+def scope_within(child: MandateScope, parent: MandateScope | EffectiveScope, store: SQLiteStore) -> bool:
+    """Whether the declared scope ``child`` is no broader than ``parent``."""
     if isinstance(parent, EffectiveScope):
-        return all(_scope_subset(child, bound, store) for bound in parent.bounds)
+        return all(scope_within(child, bound, store) for bound in parent.bounds)
     if parent.is_empty():
         return True
     if child.is_empty():

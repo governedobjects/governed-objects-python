@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -33,8 +34,8 @@ from governed_objects.delegation.projection import MandateProjection
 from governed_objects.delegation.configuration import DelegationConfiguration, DelegationConfigurationError
 from governed_objects.delegation.materializer import materialize_mandate
 from governed_objects.delegation.mandate import DelegatedMandate
-from governed_objects.delegation.scope import declares_no_more_than
-from governed_objects.relationships.vocabulary import DELEGATED_BY, DELEGATED_TO, DERIVED_FROM
+from governed_objects.delegation.scope import MandateScope, declares_no_more_than
+from governed_objects.relationships.vocabulary import DELEGATED_BY, DELEGATED_TO, DERIVED_FROM, SCOPED_TO
 from governed_objects.delegation.resolver import MandateResolver, ResolvedMandateAuthority
 from governed_objects.delegation.service import MandateService
 from governed_objects.delegation.validator import DelegationSpec, DelegationValidator
@@ -83,6 +84,31 @@ def _mandate_structure(relationships):
     """The principal, delegate and parent links, which are fixed at creation."""
     return sorted((r.relation, r.target_id) for r in relationships
                   if r.relation in (DELEGATED_BY, DELEGATED_TO, DERIVED_FROM))
+
+
+def _is_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _well_formed_relationship(relation: Any, target_id: Any, target_type: Any = None) -> bool:
+    return _is_name(relation) and _is_name(target_id) and (target_type is None or isinstance(target_type, str))
+
+
+def _relationship_entries(raw: Any) -> list[Mapping] | None:
+    """The relationships of a create command as a list read exactly once, or
+    None when any part of the input is malformed."""
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes, Mapping)):
+        return None
+    try:
+        entries = list(raw)
+    except TypeError:
+        return None
+    if any(not isinstance(entry, Mapping) or not _well_formed_relationship(
+            entry.get("relation"), entry.get("target_id"), entry.get("target_type")) for entry in entries):
+        return None
+    return entries
 
 
 class GovernedObjectRuntime:
@@ -152,7 +178,7 @@ class GovernedObjectRuntime:
         self._mandate_resolver = MandateResolver(
             store, clock=self._clock, validate_binding=self._validate_delegation_binding,
             scope_decoder=self._decode_legacy_scope,
-            principal_capabilities=self._principal_capabilities,
+            principal_source=self._principal,
         )
         self._delegation_validator = DelegationValidator(store)
         self._mandate_projection = MandateProjection(store, resolver=self._mandate_resolver)
@@ -270,7 +296,7 @@ class GovernedObjectRuntime:
             if isinstance(command, ReadObject):
                 return result
             return self._shape_accepted(result, actor, command_context)
-        stored = self._store.get(command.object_id) if command.object_id else None
+        stored = self._store.get(command.object_id) if _is_name(command.object_id) else None
         if stored is None or self._requester_can_read(actor, stored, command_context):
             return result
         result.object_version = None
@@ -442,9 +468,10 @@ class GovernedObjectRuntime:
         """Stage supported reconstruction before installing state and edges.
 
         ReplayRefused is content-free; None means only a missing target. A type
-        without a registered reducer is refused. Legacy opt-in changes ordering,
-        not binding requirements. Supported no-history/decline fallback is not
-        reconstruction proof.
+        without a registered reducer, an object without accepted history, a
+        first event that yields no state, and relationship history that repeats
+        an addition or removes an absent relationship are refused. Legacy opt-in
+        changes ordering, not these requirements.
         """
         stored = self._store.get(object_id)
         if stored is None:
@@ -571,9 +598,8 @@ class GovernedObjectRuntime:
         accepted-history positions, unlike timestamp-ordered ``history()``
         event/audit rows. Replay defaults to positioned accepted revisions;
         unpositioned accepted history requires explicit ``allow_legacy=True``
-        for legacy timestamp ordering. Exact binding and a registered reducer
-        are required; supported no-history/decline fallbacks are not proof of
-        reconstruction.
+        for legacy timestamp ordering. Exact binding, a registered reducer and
+        a history that begins by establishing state are required.
         """
         return self._store.list_accepted_for_object(object_id)
 
@@ -695,7 +721,7 @@ class GovernedObjectRuntime:
         relation = command.payload.get("relation", "")
         target_id = command.payload.get("target_id", "")
         target_type = command.payload.get("target_type")
-        if not relation or not target_id:
+        if not _well_formed_relationship(relation, target_id, target_type):
             return self._deny(
                 stored.id,
                 stored.type,
@@ -856,7 +882,7 @@ class GovernedObjectRuntime:
 
         relation = command.payload.get("relation", "")
         target_id = command.payload.get("target_id", "")
-        if not relation or not target_id:
+        if not _well_formed_relationship(relation, target_id):
             return self._deny(
                 stored.id,
                 stored.type,
@@ -985,6 +1011,13 @@ class GovernedObjectRuntime:
         actor: Actor,
         command_context: CommandContext | None = None,
     ) -> CommandResult:
+        # Purely syntactic, and checked first: nothing, not even an audit row,
+        # can be recorded under an identity that is not one.
+        if not _is_name(command.object_id):
+            return self._finalize(CommandResult(
+                decision=Decision.DENY, reason='create requires a non-empty string object identity',
+                action='create', deny_reason=DenyReason.SCHEMA_INVALID.value,
+            ))
         if command.object_type == 'DelegatedMandate':
             try:
                 self.require_delegation()
@@ -1008,7 +1041,7 @@ class GovernedObjectRuntime:
         # A create always starts in the type's default state.
         state = type_def.default_state()
         requested_state = command.payload.get("state")
-        relationships = command.payload.get("relationships", [])
+        relationships = _relationship_entries(command.payload.get("relationships"))
 
         auth, auth_deny = self._resolve_auth(command_context)
         if auth_deny is not None:
@@ -1023,10 +1056,11 @@ class GovernedObjectRuntime:
             mandate=auth.mandate if auth else None,
             resolved_mandate=auth.resolved_mandate if auth else None,
             purpose=auth.purpose if auth else None,
+            **self._child_scope_argument(command, type_def, data, relationships, auth),
         )
         if policy_decision.decision == Decision.DENY:
             return self._deny(
-                command.object_id or "new",
+                command.object_id,
                 command.object_type or "",
                 actor,
                 "create",
@@ -1037,7 +1071,7 @@ class GovernedObjectRuntime:
                 command_context=command_context,
             )
 
-        if command.object_id and self._store.identities_present([command.object_id]):
+        if self._store.identities_present([command.object_id]):
             return self._finalize(
                 CommandResult(
                     decision=Decision.DENY,
@@ -1050,7 +1084,7 @@ class GovernedObjectRuntime:
 
         if requested_state is not None and requested_state != state:
             return self._deny(
-                command.object_id or "new",
+                command.object_id,
                 command.object_type or "",
                 actor,
                 "create",
@@ -1067,7 +1101,7 @@ class GovernedObjectRuntime:
             valid, checks, reason = adapter.validate_create(type_def, data)
             if not valid:
                 return self._deny(
-                    command.object_id or "new",
+                    command.object_id,
                     command.object_type or "",
                     actor,
                     "create",
@@ -1081,7 +1115,7 @@ class GovernedObjectRuntime:
             valid, checks, errors = self._schema.validate(type_def, data)
             if not valid:
                 return self._deny(
-                    command.object_id or "new",
+                    command.object_id,
                     command.object_type or "",
                     actor,
                     "create",
@@ -1102,30 +1136,28 @@ class GovernedObjectRuntime:
 
         # A create asserts only the new object's own outgoing relationships, each
         # once (REL-OWNER-001, REL-MULT-001).
-        source_id = command.object_id or ""
-        try:
-            foreign_source = any(
-                rel_data.get("source_id", source_id) != source_id for rel_data in relationships
+        source_id = command.object_id
+        if relationships is None:
+            return self._deny(
+                source_id, command.object_type or "", actor, "create",
+                "every relationship requires a type and a target", None, state,
+                deny_reason=DenyReason.RELATIONSHIP_INVALID, command_context=command_context,
             )
-            canonical_rels = [] if foreign_source else [
-                canonical_relationship(
-                    source_id,
-                    rel_data["relation"], rel_data["target_id"], target_type=rel_data.get("target_type"),
-                ) for rel_data in relationships
-            ]
-        except (KeyError, ValueError, TypeError, AttributeError):
-            if command.object_type != 'DelegatedMandate':
-                raise
-            return self._finalize(CommandResult(
-                decision=Decision.DENY, reason='mandate authority unavailable',
-                deny_reason=DenyReason.MANDATE_INVALID.value,
-            ))
+        foreign_source = any(
+            rel_data.get("source_id", source_id) != source_id for rel_data in relationships
+        )
+        canonical_rels = [] if foreign_source else [
+            canonical_relationship(
+                source_id,
+                rel_data["relation"], rel_data["target_id"], target_type=rel_data.get("target_type"),
+            ) for rel_data in relationships
+        ]
 
         triples = {(r.source_id, r.relation, r.target_id) for r in canonical_rels}
         undeclared = any(not type_def.allows_relationship_type(r.relation) for r in canonical_rels)
         if foreign_source or undeclared or len(triples) != len(canonical_rels):
             return self._deny(
-                source_id or "new",
+                source_id,
                 command.object_type or "",
                 actor,
                 "create",
@@ -1139,7 +1171,7 @@ class GovernedObjectRuntime:
             )
 
         obj = GovernedObject(
-            id=command.object_id or "",
+            id=command.object_id,
             type=command.object_type or "",
             type_version=type_def.type_version,
             version=1,
@@ -1168,7 +1200,7 @@ class GovernedObjectRuntime:
             create_details["governance_reference"] = governance_reference
 
         with self._store.observation_transaction():
-            if command.object_id and self._store.identities_present([command.object_id]):
+            if self._store.identities_present([command.object_id]):
                 return self._finalize(
                     CommandResult(
                         decision=Decision.DENY,
@@ -1626,8 +1658,30 @@ class GovernedObjectRuntime:
         self._delegation.validate(self._types, self._adapters, self._extensions)
         return self._delegation
 
-    def _principal_capabilities(self, principal_id: str) -> frozenset[str]:
-        return frozenset(self.require_delegation().actor(principal_id).capabilities)
+    def _principal(self, principal_id: str) -> Actor:
+        return self.require_delegation().actor(principal_id)
+
+    def _child_scope_argument(self, command, type_def, data, relationships, auth) -> dict[str, MandateScope]:
+        """For a mandate created under a scoped acting mandate, the scope the
+        new mandate declares. Nothing is passed when that cannot be established,
+        which leaves the create outside the acting mandate's scope. Admission of
+        the child, including its parent link, is checked separately."""
+        if (command.object_type != 'DelegatedMandate' or relationships is None
+                or auth is None or auth.resolved_mandate is None or auth.resolved_mandate.scope.is_empty()
+                or not isinstance(self._policy, CapabilityPolicyEvaluator)):
+            return {}
+        try:
+            candidate = GovernedObject(id=command.object_id, type=command.object_type,
+                                       type_version=type_def.type_version, state=type_def.default_state(), data=data)
+            declared = materialize_mandate(
+                candidate, self._store, scope_decoder=self.require_delegation().scope_decoder,
+                relationships=[canonical_relationship(entry.get('source_id', command.object_id),
+                                                      entry['relation'], entry['target_id'])
+                               for entry in relationships],
+            )
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return {}
+        return {'delegated_scope': declared.scope}
 
     def _decode_legacy_scope(self, scoped_to, store):
         return self.require_delegation().scope_decoder(scoped_to, store)
@@ -1665,8 +1719,21 @@ class GovernedObjectRuntime:
                                       'mandate scope may only narrow after creation',
                                       obj.state, obj.state, deny_reason=DenyReason.RELATIONSHIP_INVALID,
                                       command_context=command_context)
+                # Scope edges, once held, stay in step with scope data. Any
+                # other mismatch is refused by materialization itself.
+                targets = mandate.scope.object_ids or mandate.scope.relationship_constraints
+                if (obj.data.get('scope') and targets
+                        and any(r.relation == SCOPED_TO for r in existing)
+                        and not any(r.relation == SCOPED_TO for r in relationships)):
+                    return self._deny(obj.id, obj.type, actor, action,
+                                      'mandate scope relationships must match its declared scope',
+                                      obj.state, obj.state, deny_reason=DenyReason.RELATIONSHIP_INVALID,
+                                      command_context=command_context)
             principal = configuration.actor(mandate.principal_id)
             configuration.actor(mandate.delegate_actor_id)
+            # Only the principal puts its delegation into force.
+            if action == 'activate' and mandate.principal_id != actor.id:
+                raise ValueError('only the principal activates a mandate')
             if action == 'create':
                 # An actor delegates only its own authority, and a create made
                 # under a mandate derives from that mandate.
