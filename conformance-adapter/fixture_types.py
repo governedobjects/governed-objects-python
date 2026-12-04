@@ -22,9 +22,9 @@ PORTABLE_IDS = frozenset({"conformance.record"})
 PERMISSION_CAPABILITY = {
     "read": "conformance.read",
     "create": "conformance.create",
-    "update": "conformance.mutate",
-    "add_relationship": "conformance.mutate",
-    "remove_relationship": "conformance.mutate",
+    "update": "conformance.update",
+    "add_relationship": "conformance.add_relationship",
+    "remove_relationship": "conformance.remove_relationship",
     "transition": "conformance.transition",
 }
 
@@ -50,16 +50,13 @@ def update_action(field: str) -> str:
 
 
 def target_actions(spec: dict[str, Any]) -> dict[str, str]:
-    """Lifecycle target state -> native action name. A target no declared lifecycle action
-    reaches gets an action ``reach_<state>`` that no state permits, so a request to enter
-    it is evaluated by the runtime and refused."""
-    mapping: dict[str, str] = {}
-    for name, action in spec.get("actions", {}).items():
-        if action["kind"] == "lifecycle":
-            mapping[action["to"]] = name
-    for state in (spec.get("lifecycle") or {}).get("states", []):
-        mapping.setdefault(state, f"reach_{state}")
-    return mapping
+    """Lifecycle target state -> native action name, which is the state itself: the runner
+    asks for a state, so a result naming the action names only what was asked. A target no
+    declared lifecycle action reaches is permitted in no state, so a request to enter it is
+    evaluated by the runtime and refused."""
+    targets = [a["to"] for a in spec.get("actions", {}).values() if a["kind"] == "lifecycle"]
+    states = (spec.get("lifecycle") or {}).get("states", [])
+    return {state: state for state in [*states, *targets]}
 
 
 def effects(spec: dict[str, Any]) -> dict[str, str]:
@@ -72,9 +69,10 @@ def effects(spec: dict[str, Any]) -> dict[str, str]:
     for field in data_fields(spec):
         out[update_action(field)] = "state_updated"
     for name, action in spec.get("actions", {}).items():
-        out[name] = "state_updated" if action["kind"] == "state" else "lifecycle_transition"
+        if action["kind"] == "state":
+            out[name] = "state_updated"
     for action in target_actions(spec).values():
-        out.setdefault(action, "lifecycle_transition")
+        out[action] = "lifecycle_transition"
     return out
 
 
@@ -99,13 +97,12 @@ def legacy_definition(type_id: str, spec: dict[str, Any]) -> ObjectTypeDefinitio
         "remove_relationship": ActionDef(requires=[cap["remove_relationship"]]),
     }
     outgoing: dict[str, dict[str, str]] = {s: {} for s in lifecycle["states"]}
-    for name, action in spec.get("actions", {}).items():
+    for name in target_actions(spec).values():
+        actions[name] = ActionDef(requires=[cap["transition"]])
+    for action in spec.get("actions", {}).values():
         if action["kind"] == "lifecycle":
-            actions[name] = ActionDef(requires=[cap["transition"]])
             for source in action["from"]:
-                outgoing[source][name] = action["to"]
-    for action in target_actions(spec).values():
-        actions.setdefault(action, ActionDef(requires=[cap["transition"]]))
+                outgoing[source][action["to"]] = action["to"]
     if any(a["kind"] == "state" for a in spec.get("actions", {}).values()):
         for field in data_fields(spec):
             actions[update_action(field)] = ActionDef(requires=[cap["update"]])
@@ -127,16 +124,20 @@ def legacy_definition(type_id: str, spec: dict[str, Any]) -> ObjectTypeDefinitio
 def portable_description(type_id: str, spec: dict[str, Any]) -> dict[str, Any]:
     """Input for ``build_type_definition`` (the runtime's portable-type path)."""
     lc = spec["lifecycle"]
+    actions: dict[str, dict[str, Any]] = {}
+    for name, a in spec["actions"].items():
+        if a["kind"] == "state":
+            actions[name] = {"kind": "state"}
+        else:
+            entry = actions.setdefault(a["to"], {"kind": "lifecycle", "from": [], "to": a["to"]})
+            entry["from"].extend(s for s in a["from"] if s not in entry["from"])
     return {
         "type_identity": type_id,
         "type_version": spec["version"],
         "state_fields": dict(spec["fields"]),
         "lifecycle": {"states": list(lc["states"]), "transitions": [list(t) for t in lc["transitions"]]},
         "relationship_types": list(spec.get("relationship_types", [])),
-        "actions": {
-            name: ({"kind": "state"} if a["kind"] == "state" else {"kind": "lifecycle", "from": a["from"], "to": a["to"]})
-            for name, a in spec["actions"].items()
-        },
+        "actions": actions,
     }
 
 

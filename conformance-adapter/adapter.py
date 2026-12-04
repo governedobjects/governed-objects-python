@@ -73,11 +73,12 @@ from governed_objects.policy.reasons import DenyReason  # noqa: E402
 from governed_objects.runtime.runtime import GovernedObjectRuntime  # noqa: E402
 from governed_objects.types.registry import TypeRegistry  # noqa: E402
 
-from conformance_types import ConformanceFixtureAdapter  # noqa: E402
+from conformance_types import ConformanceFixtureAdapter, ConformanceHistoryReducer  # noqa: E402
 import fixture_types as ft  # noqa: E402
 
 WORK_ITEM = "conformance.work-item"
 RECORD = "conformance.record"
+REPLAY_TYPES = (WORK_ITEM, RECORD)
 GOVERNANCE_REF = "conformance-governance/1"
 
 
@@ -167,11 +168,15 @@ class AdapterSession:
                 rules[kind] = {"create": ft.blank_rules(spec, "create"), "update": ft.blank_rules(spec, "update")}
                 updates[kind] = {ft.update_action(f): f for f in ft.data_fields(spec)}
         self._store = SQLiteStore(self._db)
+        extensions = TypeExtensionRegistry()
+        for fixture_id in REPLAY_TYPES:
+            if fixture_id in self._kind_of:
+                extensions.register_reducer(self._kind_of[fixture_id], ConformanceHistoryReducer())
         self._runtime = GovernedObjectRuntime(
             self._store,
             type_registry=self._types,
             adapters=[ConformanceFixtureAdapter(rules, updates), PortableTypeAdapter(self._types)],
-            extension_registry=TypeExtensionRegistry(),
+            extension_registry=extensions,
             providers=ProviderRegistry(),
             application_registry=ApplicationRegistry(),
             governance=TypeScopedGovernance("conformance", governance),
@@ -181,7 +186,6 @@ class AdapterSession:
             caps = [] if name in self._revoked else [
                 IMPORT_CAPABILITY if p == "import" else ft.PERMISSION_CAPABILITY[p] for p in perms
             ]
-            # mutate covers update and both relationship permissions in this runtime
             self._actors[name] = Actor(id=name, type=ActorType.SERVICE, capabilities=list(dict.fromkeys(caps)))
 
     def define_fixture_types(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -217,7 +221,7 @@ class AdapterSession:
             "core_claimed": True,
             "profiles_claimed": [],
             "replay": True,
-            "replay_types": [WORK_ITEM, RECORD],
+            "replay_types": list(REPLAY_TYPES),
             "mutable_objects": True,
             "expected_version_required": False,
             "unconditional_mutation": True,

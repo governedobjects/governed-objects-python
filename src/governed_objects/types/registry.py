@@ -123,6 +123,9 @@ def _resolve_type(kind: str, all_raw: dict[str, dict]) -> ObjectTypeDefinition:
     type_version = str(raw.get("version") or REFERENCE_RUNTIME_DEFAULT_TYPE_VERSION)
     if parent_kind and "version" not in raw:
         type_version = parent.type_version
+    extra = {k: v for k, v in raw.items() if k not in consumed}
+    if parent_kind and "relationship_types" not in raw and "relationship_types" in parent.extra:
+        extra["relationship_types"] = parent.extra["relationship_types"]
     return ObjectTypeDefinition(
         kind=kind,
         type_version=type_version,
@@ -135,7 +138,7 @@ def _resolve_type(kind: str, all_raw: dict[str, dict]) -> ObjectTypeDefinition:
         read_requires=read_requires,
         read_open=read_open,
         canonical_state_map=canonical_state_map,
-        extra={k: v for k, v in raw.items() if k not in consumed},
+        extra=extra,
     )
 
 

@@ -3,7 +3,7 @@
 """Draft2 Core remediation — Type Version, relationships, outcomes, replay."""
 
 from __future__ import annotations
-from tests.generic_bootstrap import generic_dependencies
+from tests.generic_bootstrap import generic_dependencies, synthetic_extensions
 
 from pathlib import Path
 
@@ -137,7 +137,7 @@ def runtime(tmp_path: Path, draft2_types: Path, draft2_actors: Path) -> Governed
     return GovernedObjectRuntime(
         SQLiteStore(tmp_path / "draft2.db"),
         type_registry=types,
-        **generic_dependencies(),
+        **generic_dependencies(extensions=synthetic_extensions("Draft2WorkItem")),
         actors=ActorRegistry(draft2_actors),
         adapters=[Draft2WorkItemAdapter()],
     )

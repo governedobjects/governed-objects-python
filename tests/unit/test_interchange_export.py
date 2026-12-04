@@ -9,7 +9,7 @@ time.
 """
 
 from __future__ import annotations
-from tests.generic_bootstrap import generic_dependencies
+from tests.generic_bootstrap import generic_dependencies, synthetic_extensions
 
 import json
 import sqlite3
@@ -137,7 +137,7 @@ def _runtime(db: Path, governance: dict | None = CFG_PRIMARY) -> GovernedObjectR
     return GovernedObjectRuntime(
         SQLiteStore(db),
         type_registry=registry,
-        **generic_dependencies(),
+        **generic_dependencies(extensions=synthetic_extensions(*(t["type_identity"] for t in TYPES))),
         adapters=[PortableTypeAdapter(registry)],
         governance=None if governance is None else TypeScopedGovernance("CFG", governance),
     )

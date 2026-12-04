@@ -120,6 +120,7 @@ def env(request, tmp_path):
     rt = build(store=store, type_registry=types, adapters=[adapter, mandate_adapter], extension_registry=extensions,
                providers=providers, application_registry=applications, delegation=delegation)
     assert rt.execute(CreateObject("target", KIND, {"public": "visible", "secret": "protected"}), actor=owner).decision == Decision.ALLOW
+    adapter.calls.clear()  # shaping the accepted create is setup, not an observed effect
     yield SimpleNamespace(rt=rt, store=store, types=types, provider=provider, adapter=adapter, owner=owner, entry=request.param)
     store.close()
 

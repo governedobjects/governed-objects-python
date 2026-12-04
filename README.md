@@ -10,16 +10,16 @@ for the normative rules this runtime implements and tests against.
 
 ## Status
 
-Experimental, version 0.2.1, `0.x`. This is not a production product,
+Experimental, version 0.3.0, `0.x`. This is not a production product,
 conformance certification, or interoperability approval. It targets
 specification revision `draft2.2` and self-reports 76/0/2/0 (pass/not
-applicable/not executable/fail) against Core conformance suite 0.1.0 for that revision;
+applicable/not executable/fail) against Core conformance suite 0.2.0 for that revision;
 see the conformance adapter below to reproduce that result yourself. The
 suite's own claim text for that run:
 
-> governed-objects-python 0.2.1 passes the Governed Objects Conformance Suite
-> 0.1.0 for v0alpha1 draft2.2 Core (self-attested; not certified). Not
-> executed by suite 0.1.0: D22-CON-001, D22-CS4-003. Conditional capabilities
+> governed-objects-python 0.3.0 passes the Governed Objects Conformance Suite
+> 0.2.0 for v0alpha1 draft2.2 Core (self-attested; not certified). Not
+> executed by suite 0.2.0: D22-CON-001, D22-CS4-003. Conditional capabilities
 > claimed: create_with_relationships, governance_reconfiguration,
 > mutable_objects, relationship_add, relationship_remove, replay, restart,
 > restoration, semantic_portability_view, type_version_exposed,

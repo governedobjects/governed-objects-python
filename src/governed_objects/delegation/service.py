@@ -196,16 +196,12 @@ class MandateService:
         self,
         mandate_id: str,
         *,
-        actor: Actor | None = None,
+        actor: Actor,
         expected_version: int | None = None,
     ) -> DelegatedMandate | None:
-        mandate = self.get(mandate_id)
-        if mandate is None:
+        """Revoke as the calling actor; no identity is ever assumed."""
+        if not isinstance(actor, Actor) or self.get(mandate_id) is None:
             return None
-        if actor is None:
-            if self._actors is None:
-                return None
-            actor = self._actors.resolve(mandate.principal_id)
         obj = self._resolver.get_object(mandate_id)
         if obj is None:
             return None

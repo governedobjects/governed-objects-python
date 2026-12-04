@@ -53,6 +53,20 @@ class EffectiveScope:
         return all(bound.is_empty() for bound in self.bounds)
 
 
+def declares_no_more_than(new: MandateScope, old: MandateScope) -> bool:
+    """Whether ``new`` only drops from, or first bounds, the declaration ``old``.
+
+    Compares declarations, not the objects they match now: membership by type or
+    relationship changes over time.
+    """
+    if old.is_empty():
+        return True
+    if new.is_empty():
+        return False
+    return (new.object_ids <= old.object_ids and new.object_types <= old.object_types
+            and set(new.relationship_constraints) <= set(old.relationship_constraints))
+
+
 def scope_allows(
     scope: MandateScope | EffectiveScope,
     obj: GovernedObject,

@@ -4,12 +4,42 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from governed_objects.domain.models import CommandResult, Decision
+from governed_objects.domain.command import Command
+from governed_objects.domain.command_context import CommandContext
+from governed_objects.domain.models import Actor, CommandResult, Decision
 from governed_objects.persistence.sqlite import SQLiteStore, _connection_locked
+
+
+@dataclass(frozen=True)
+class Receipt:
+    request_hash: str
+    result: CommandResult
+
+
+def request_fingerprint(command: Command, actor: Actor, context: CommandContext) -> str | None:
+    """Canonical hash of everything a receipt is bound to, or None when the
+    payload has no canonical JSON form."""
+    request = {
+        "object_id": command.object_id,
+        "actor_id": actor.id,
+        "mandate_id": context.mandate_id,
+        "application_id": context.application_id,
+        "purpose": context.purpose,
+        "action": command.action,
+        "object_type": command.object_type,
+        "payload": command.payload,
+    }
+    try:
+        encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 class IdempotencyStore:
@@ -39,57 +69,63 @@ class IdempotencyStore:
             );
             CREATE INDEX IF NOT EXISTS idx_command_attempts_command
                 ON command_attempts(command_id);
+            CREATE TABLE IF NOT EXISTS command_receipts (
+                object_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                command_id TEXT NOT NULL,
+                correlation_id TEXT,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (object_id, actor_id, idempotency_key)
+            );
             """
         )
         self._store._conn.commit()
 
     @_connection_locked
-    def get(self, object_id: str, idempotency_key: str) -> CommandResult | None:
+    def get(self, object_id: str, actor_id: str, idempotency_key: str) -> Receipt | None:
         row = self._store._conn.execute(
             """
-            SELECT result_json, status FROM command_attempts
-            WHERE object_id = ? AND idempotency_key = ?
+            SELECT request_hash, result_json FROM command_receipts
+            WHERE object_id = ? AND actor_id = ? AND idempotency_key = ?
             """,
-            (object_id, idempotency_key),
+            (object_id, actor_id, idempotency_key),
         ).fetchone()
-        if row is None or not row["result_json"]:
+        if row is None:
             return None
-        if row["status"] != "succeeded":
-            return None
-        return _result_from_json(row["result_json"])
+        return Receipt(row["request_hash"], _result_from_json(row["result_json"]))
 
     @_connection_locked
     def put(
         self,
         object_id: str,
+        actor_id: str,
         idempotency_key: str,
+        request_hash: str,
         result: CommandResult,
         *,
         command_id: str | None = None,
         correlation_id: str | None = None,
     ) -> None:
-        now = datetime.now(UTC).isoformat()
+        """Record the receipt of an accepted request; an existing one is never replaced."""
         self._store._conn.execute(
             """
-            INSERT INTO command_attempts (
-                command_id, object_id, idempotency_key, correlation_id,
-                status, provider_outcome, result_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 'succeeded', NULL, ?, ?, ?)
-            ON CONFLICT(object_id, idempotency_key) DO UPDATE SET
-                command_id=excluded.command_id,
-                correlation_id=excluded.correlation_id,
-                status=excluded.status,
-                result_json=excluded.result_json,
-                updated_at=excluded.updated_at
+            INSERT INTO command_receipts (
+                object_id, actor_id, idempotency_key, request_hash,
+                command_id, correlation_id, result_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                command_id or "",
                 object_id,
+                actor_id,
                 idempotency_key,
+                request_hash,
+                command_id or "",
                 correlation_id,
                 json.dumps(_result_to_json(result)),
-                now,
-                now,
+                datetime.now(UTC).isoformat(),
             ),
         )
         self._store._commit_if_autonomous()

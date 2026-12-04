@@ -83,7 +83,7 @@ def test_generic_create_refuses_malformed_relationships_and_status(rt, encoding)
     elif encoding == 'missing-target':
         del rels[0]['target_id']
     refused(runtime, adapter, lambda: runtime.execute(CreateObject(
-        'p', 'DelegatedMandate', data, state='suspended' if encoding == 'status' else 'active',
+        'p', 'DelegatedMandate', data, state='suspended' if encoding == 'status' else None,
         relationships=rels), actor=OWNER))
 
 
@@ -100,8 +100,9 @@ def test_generic_relationship_changes_validate_before_acceptance(rt, change):
         'missing-parent': AddRelationship('p', 'derived_from', 'absent'),
         'legacy-without-decoder': AddRelationship('p', 'scoped_to', 'a'),
     }[change]
+    version = runtime._store.get('p').version
     refused(runtime, adapter, lambda: runtime.execute(command, actor=OWNER,
-                                                     command_context=CommandContext(expected_version=1)))
+                                                     command_context=CommandContext(expected_version=version)))
 
 
 @pytest.mark.parametrize('dimension', ['disjoint-scope', 'cross-types', 'cross-relationship', 'purpose', 'caps', 'time'])
@@ -109,7 +110,8 @@ def test_generic_administration_cannot_bypass_service_narrowing(rt, dimension):
     runtime, adapter = rt
     assert create(runtime, scope={'object_ids': ['a']}, purposes=['work'],
                   valid_until='2026-10-28T13:00:00Z').decision == 'ALLOW'
-    child = dict(scope={}, purposes=[], valid_until=None)
+    # The child matches its parent's scope and end time except in the dimension under test.
+    child = dict(scope={'object_ids': ['a']}, purposes=[], valid_until='2026-10-28T13:00:00Z')
     if dimension == 'disjoint-scope':
         child['scope'] = {'object_ids': ['b']}
     elif dimension == 'cross-types':

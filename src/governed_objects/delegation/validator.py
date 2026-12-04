@@ -22,6 +22,7 @@ class DelegationViolation(StrEnum):
     DELEGATION_CYCLE = "DELEGATION_CYCLE"
     DELEGATION_DEPTH_EXCEEDED = "DELEGATION_DEPTH_EXCEEDED"
     PRINCIPAL_CAPABILITY_MISSING = "PRINCIPAL_CAPABILITY_MISSING"
+    PRINCIPAL_NOT_PARENT_DELEGATE = "PRINCIPAL_NOT_PARENT_DELEGATE"
 
 
 @dataclass
@@ -86,6 +87,8 @@ class DelegationValidator:
             if not spec.capabilities.issubset(ceiling.capabilities):
                 violations.append(DelegationViolation.PRINCIPAL_CAPABILITY_MISSING)
         else:
+            if principal.id != parent_mandate.delegate_actor_id:
+                violations.append(DelegationViolation.PRINCIPAL_NOT_PARENT_DELEGATE)
             ceiling = DelegationAuthority(
                 capabilities=parent_mandate.capabilities,
                 scope=parent_mandate.scope,
@@ -128,7 +131,7 @@ def _time_subset(
 ) -> bool:
     if parent_from is not None and child_from is not None and child_from < parent_from:
         return False
-    if parent_until is not None and child_until is not None and child_until > parent_until:
+    if parent_until is not None and (child_until is None or child_until > parent_until):
         return False
     return True
 
@@ -139,7 +142,7 @@ def _scope_subset(child: MandateScope, parent: MandateScope, store: SQLiteStore)
     if parent.is_empty():
         return True
     if child.is_empty():
-        return True
+        return False
 
     for oid in child.object_ids:
         obj = store.get(oid)

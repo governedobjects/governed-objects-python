@@ -73,14 +73,15 @@ class EventReplayer:
             return None
 
         events = self._admitted_events(stored, allow_legacy)
+        # Without a reducer nothing can be rebuilt from history, and returning
+        # the stored snapshot would present it as reconstructed.
+        reducer = self._extensions.reducer_for(stored.type)
+        if reducer is None:
+            raise ReplayRefused()
         if not events:
             return stored
 
-        reducer = self._extensions.reducer_for(stored.type)
         type_version = stored.type_version
-
-        if reducer is None:
-            return stored.model_copy(update={"type_version": type_version})
 
         state = reducer.reduce(None, events[0])
         if state is None:

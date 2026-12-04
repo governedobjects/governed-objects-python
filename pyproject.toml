@@ -1,6 +1,6 @@
 [project]
 name = "governed-objects"
-version = "0.2.1"
+version = "0.3.0"
 description = "Governed Objects runtime — a reusable primitive for policy-aware organizational assets"
 readme = "README.md"
 license = "Apache-2.0"

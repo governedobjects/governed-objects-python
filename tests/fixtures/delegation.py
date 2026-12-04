@@ -8,7 +8,7 @@ from governed_objects.adapters.mandate import MandateAdapter
 from governed_objects.agent.session import GovernedAgentSession
 from governed_objects.applications.registry import ApplicationDefinition, ApplicationRegistry
 from governed_objects.domain.clock import FixedClock
-from governed_objects.domain.command import CreateObject
+from governed_objects.domain.command import CreateObject, TransitionState
 from governed_objects.domain.models import Actor, ActorType
 from governed_objects.events.reducers.mandate import MandateEventReducer
 from governed_objects.delegation.configuration import DelegationConfiguration
@@ -116,14 +116,23 @@ def session(runtime, mandate='p', actor=DELEGATE, app='full', purpose='work'):
 
 
 def create(runtime, mid='p', parent=None, **data):
-    """Generic administration of well-formed declarations, not service issuance."""
+    """Generic administration of well-formed declarations, not service issuance.
+
+    The principal issues its own draft and then activates it; a child's
+    principal is the delegate of its parent.
+    """
+    principal = DELEGATE if parent else OWNER
     values = dict(capabilities=['signal.read', 'signal.finish'], purposes=['work'],
                   scope={}, parent_mandate_id=parent)
     values.update(data)
-    return runtime.execute(CreateObject(mid, 'DelegatedMandate', values, state='active', relationships=[
-        {'source_id': mid, 'relation': 'delegated_by', 'target_id': OWNER.id},
+    created = runtime.execute(CreateObject(mid, 'DelegatedMandate', values, relationships=[
+        {'source_id': mid, 'relation': 'delegated_by', 'target_id': principal.id},
         {'source_id': mid, 'relation': 'delegated_to', 'target_id': DELEGATE.id},
-    ]), actor=OWNER)
+    ]), actor=principal)
+    if created.decision != 'ALLOW':
+        return created
+    activated = runtime.execute(TransitionState(mid, 'activate'), actor=principal)
+    return created if activated.decision == 'ALLOW' else activated
 
 
 def snapshot(runtime):

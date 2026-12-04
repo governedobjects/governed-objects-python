@@ -72,11 +72,13 @@ class MandateResolver:
         clock: Clock | None = None,
         validate_binding=None,
         scope_decoder=None,
+        principal_capabilities=None,
     ) -> None:
         self._store = store
         self._clock = clock or SystemClock()
         self._validate_binding = validate_binding
         self._scope_decoder = scope_decoder
+        self._principal_capabilities = principal_capabilities
 
     def get_object(self, mandate_id: str) -> GovernedObject | None:
         if self._validate_binding is None:
@@ -118,7 +120,11 @@ class MandateResolver:
                 ancestor_reason = DenyReason.MANDATE_UNKNOWN
                 break
             parent = materialize_mandate(parent_obj, self._store, scope_decoder=self._scope_decoder)
+            child = bounds[-1]
             bounds.append(parent)
+            if parent.delegate_actor_id != child.principal_id:
+                ancestor_reason = DenyReason.MANDATE_INVALID
+                break
             if parent.status == MandateStatus.REVOKED or parent_obj.state == "revoked":
                 ancestor_reason = DenyReason.PARENT_MANDATE_REVOKED
                 break
@@ -135,7 +141,13 @@ class MandateResolver:
             current_parent = parent.parent_mandate_id
             depth += 1
 
+        # No broader than any mandate in the chain, nor than what each of their
+        # principals holds now (DEL-NARROW-001).
+        if self._principal_capabilities is None:
+            raise ValueError('delegation configuration unavailable')
         effective_caps = mandate.capabilities
+        for bound in bounds:
+            effective_caps &= bound.capabilities & self._principal_capabilities(bound.principal_id)
         effective_scope = EffectiveScope(tuple(bound.scope for bound in bounds))
         purpose_bounds = [bound.purposes for bound in bounds if bound.purposes]
         effective_purposes = frozenset.intersection(*purpose_bounds) if purpose_bounds else frozenset()
@@ -143,7 +155,6 @@ class MandateResolver:
         effective_until = mandate.valid_until
 
         for parent in bounds[1:]:
-            effective_caps = effective_caps & parent.capabilities
             effective_from = _max_dt(effective_from, parent.valid_from)
             effective_until = _min_dt(effective_until, parent.valid_until)
 

@@ -75,6 +75,19 @@ class ObjectTypeDefinition(BaseModel):
         action_def = self.actions.get(action)
         return bool(action_def and action_def.open)
 
+    def allows_relationship_type(self, relation: str) -> bool:
+        """Whether an object of this type may assert ``relation`` (TYPE-VALID-001).
+        A non-empty declared list is exhaustive; an empty or absent list allows
+        any type. A declaration that is not a list allows none."""
+        portable = self.extra.get("interchange_portable_type")
+        source = self.extra if portable is None else portable
+        declared = source.get("relationship_types")
+        if declared is None:
+            return True
+        if not isinstance(declared, (list, tuple)):
+            return False
+        return not declared or relation in declared
+
     def transition_target(self, current_state: str, action: str) -> str | None:
         state_def = self.states.get(current_state)
         if not state_def:

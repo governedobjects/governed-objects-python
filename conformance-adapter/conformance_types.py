@@ -14,7 +14,8 @@ from typing import Any
 from governed_objects.adapters.base import TypeAdapter
 from governed_objects.adapters.context import AdapterContext, AdapterExecuteResult
 from governed_objects.domain.command import Command
-from governed_objects.domain.models import Actor, GovernedObject, ValidationCheck
+from governed_objects.domain.models import Actor, GovernanceEvent, GovernedObject, ValidationCheck
+from governed_objects.events.replay import ReplayRefused
 from governed_objects.types.schema import ObjectTypeDefinition
 from governed_objects.types.validation import SchemaValidator
 
@@ -28,6 +29,31 @@ def _rejected(message: str) -> AdapterExecuteResult:
     if AdapterFailure is None:
         return AdapterExecuteResult(success=False, error_message=message)
     return AdapterExecuteResult(success=False, error_message=message, failure=AdapterFailure.INVALID)
+
+
+class ConformanceHistoryReducer:
+    """Rebuilds a fixture object from its accepted history alone; the stored
+    snapshot is never consulted."""
+
+    def reduce(self, obj: GovernedObject | None, event: GovernanceEvent) -> GovernedObject | None:
+        if event.action == "create":
+            data = event.details.get("data")
+            if data is None or event.new_state is None:
+                raise ReplayRefused()
+            return GovernedObject(
+                id=event.object_id, type=event.object_type, type_version=event.type_version,
+                version=event.object_version, state=event.new_state, data=dict(data),
+            )
+        if obj is None:
+            raise ReplayRefused()
+        if event.action in ("add_relationship", "remove_relationship"):
+            return obj.model_copy(update={"version": event.object_version})
+        image = event.details.get("accepted_post_image")
+        if image is None:
+            raise ReplayRefused()
+        return obj.model_copy(update={
+            "version": event.object_version, "state": image["state"], "data": dict(image["data"]),
+        })
 
 
 class ConformanceFixtureAdapter(TypeAdapter):

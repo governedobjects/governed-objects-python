@@ -14,8 +14,9 @@ class SyntheticReducer:
             )
         if obj is None:
             return None
+        image = event.details.get("accepted_post_image")
         return obj.model_copy(update={
             "state": event.new_state or obj.state,
-            "data": {**obj.data, **event.details.get("data", {})},
+            "data": dict(image["data"]) if image else {**obj.data, **event.details.get("data", {})},
             "version": event.object_version,
         })

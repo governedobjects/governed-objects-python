@@ -244,6 +244,9 @@ def compatibility_case(path,mode):
         elif mode=='no-reducer':
             rt._extensions=TypeExtensionRegistry()
             replayer=EventReplayer(rt._store,rt._extensions,types)
+            before=snapshot(rt);refused(lambda:replayer.reconstruct('signal'))
+            assert snapshot(rt)==before and reducer.calls==[]
+            return
         elif mode=='initial-decline':
             reducer.decline=1
         elif mode=='later-decline':
@@ -268,7 +271,7 @@ def compatibility_case(path,mode):
         assert result.type_version==VERSION and result.version==cached.version
         if mode=='later-decline':
             assert result.data=={'value':'first'} and len(reducer.calls)==3
-        elif mode in ('no-history','no-reducer','initial-decline'):
+        elif mode in ('no-history','initial-decline'):
             assert result.model_dump()==cached.model_dump()
         else:
             assert result.data=={'value':'accepted'}

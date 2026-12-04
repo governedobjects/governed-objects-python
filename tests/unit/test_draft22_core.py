@@ -716,7 +716,7 @@ def wi(tmp_path):
     types.load_directory(d)
     adapter = ProposingAdapter()
     rt = GovernedObjectRuntime(SQLiteStore(tmp_path / "wi.db"), type_registry=types, adapters=[adapter],
-                               **generic_dependencies())
+                               **generic_dependencies(extensions=synthetic_extensions("HistoryWorkItem")))
     assert rt.execute(CreateObject("W-1", "HistoryWorkItem", {"title": "t1"}), actor=LC_WRITER).decision == Decision.ALLOW
     assert rt.execute(TransitionState("W-1", "update_title"), actor=LC_WRITER).object_version == 2
     return rt, adapter

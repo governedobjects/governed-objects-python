@@ -56,6 +56,7 @@ SEMANTIC_DENY_REASONS = frozenset(
         DenyReason.TYPE_VERSION_UNSUPPORTED,
         DenyReason.IDENTITY_EXISTS,
         DenyReason.STATE_INVALID,
+        DenyReason.IDEMPOTENCY_KEY_REUSED,
     }
 )
 

@@ -59,13 +59,21 @@ def test_service_cannot_expand_from_one_matching_witness(rt, mode):
 
 def test_service_inherited_omissions_preserve_declarations_and_history(rt):
     runtime, adapter = rt
-    issue(runtime, scope=MandateScope(object_ids=frozenset({'a'})),
-          purposes=frozenset({'work'}), valid_from=NOW-timedelta(hours=1), valid_until=NOW+timedelta(hours=1))
-    issue(runtime, 'child', principal=DELEGATE, delegate=WORKER, parent_mandate_id='p')
+    scope = MandateScope(object_ids=frozenset({'a'}))
+    until = NOW+timedelta(hours=1)
+    issue(runtime, scope=scope,
+          purposes=frozenset({'work'}), valid_from=NOW-timedelta(hours=1), valid_until=until)
+    before = snapshot(runtime)
+    for omitted, violation in (({'valid_until': until}, 'SCOPE_EXPANSION'), ({'scope': scope}, 'TIME_EXPANSION')):
+        with pytest.raises(MandateValidationError) as error:
+            issue(runtime, 'child', principal=DELEGATE, delegate=WORKER, parent_mandate_id='p', **omitted)
+        assert [v.value for v in error.value.violations] == [violation]
+        assert snapshot(runtime) == before
+    issue(runtime, 'child', principal=DELEGATE, delegate=WORKER, parent_mandate_id='p',
+          scope=scope, valid_until=until)
     child = runtime._store.get('child')
-    assert child.data['scope'] == {'object_ids': [], 'object_types': [], 'relationship_constraints': []}
     assert child.data['purposes'] == []
-    assert child.data['valid_from'] is child.data['valid_until'] is None
+    assert child.data['valid_from'] is None
     authority = runtime.mandate_resolver.resolve_authority('child')
     assert authority.purposes == frozenset({'work'})
     assert authority.valid_from == NOW-timedelta(hours=1)
@@ -96,8 +104,9 @@ def test_current_scope_of_each_ancestor_is_conjunctive_even_for_captured_auth(rt
     caller = session(runtime, 'child')
     captured = caller.auth
     assert {obj.id for obj in runtime.query(DELEGATE, object_type='Signal', auth=captured)} == {'a', 'b'}
+    version = runtime._store.get(ancestor).version
     assert runtime.execute(AddRelationship(ancestor, 'scoped_to', 'a'), actor=OWNER,
-                           command_context=CommandContext(expected_version=1)).decision == 'ALLOW'
+                           command_context=CommandContext(expected_version=version)).decision == 'ALLOW'
     before = snapshot(runtime)
     adapter.effects.clear()
     assert session(runtime, ancestor).read('b').decision == 'DENY'
@@ -187,7 +196,7 @@ def test_finite_depth_refuses_unresolved_tail(rt, levels, allowed):
             runtime._store.save(template.model_copy(update={
                 'id': f'm{level}', 'data': dict(template.data, parent_mandate_id=f'm{level-1}'),
             }))
-            for relation, identity in (('delegated_by', OWNER.id), ('delegated_to', DELEGATE.id)):
+            for relation, identity in (('delegated_by', DELEGATE.id), ('delegated_to', DELEGATE.id)):
                 runtime._store.add(canonical_relationship(f'm{level}', relation, identity))
     before = snapshot(runtime)
     adapter.effects.clear()

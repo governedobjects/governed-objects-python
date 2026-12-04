@@ -103,7 +103,7 @@ def operation(name, store, obs, repair, idem):
         'repair-update': lambda: repair.save_repair(ProviderRepairResult(repair_id='existing', object_id='foreign',
             provider_name='synthetic', status=RepairStatus.APPLIED)),
         'sync': lambda: repair.append_sync_event(object_id='foreign', event_type='synthetic'),
-        'idempotency': lambda: idem.put('foreign', 'key', CommandResult(decision=Decision.ALLOW)),
+        'idempotency': lambda: idem.put('foreign', 'actor', 'key', 'hash', CommandResult(decision=Decision.ALLOW)),
         'attempt': lambda: idem.record_attempt(command_id='command', object_id='foreign', idempotency_key='key',
             correlation_id=None, status='pending'),
         'observation-setup': lambda: ObservationStore(store),
@@ -117,7 +117,7 @@ def operation(name, store, obs, repair, idem):
         'review-read': lambda: obs.get_review_case('existing'),
         'repair-stats': lambda: repair.stats(),
         'repair-read': lambda: repair.get_repair('existing'),
-        'idempotency-read': lambda: idem.get('owned', 'key'),
+        'idempotency-read': lambda: idem.get('owned', 'actor', 'key'),
         'dump': lambda: store.dump_tables(),
         'highwater': lambda: store.version_high_water('owned'),
         'list': lambda: store.list_all(),
@@ -199,8 +199,10 @@ def foreign(path, name, commit, trace):
         assert row[3] == ('PLANNED' if name == 'repair' else 'APPLIED')
     if name == 'sync':
         assert len(after['sync_audit']) == 1
-    if name in ('idempotency', 'attempt'):
-        assert after['command_attempts'][0][4] == ('succeeded' if name == 'idempotency' else 'pending')
+    if name == 'idempotency':
+        assert after['command_receipts'][0][3] == 'hash'
+    if name == 'attempt':
+        assert after['command_attempts'][0][4] == 'pending'
     if name == 'restore':
         assert 'restored' in [r[0] for r in after['objects']] and len(after['interchange_imports']) == 1
     if name == 'highwater':
@@ -228,7 +230,7 @@ def owner(path, commit, trace):
                 for name in ('audit', 'observation', 'review', 'repair', 'sync', 'idempotency'):
                     operation(name, store, obs, repair, idem)()
                 assert store.get('owned') is not None and obs.stats['observations_received'] == 1
-                assert repair.stats()['repairs_planned'] == 1 and idem.get('foreign', 'key') is not None
+                assert repair.stats()['repairs_planned'] == 1 and idem.get('foreign', 'actor', 'key') is not None
                 assert durable(path) == before, 'owner helper committed prematurely'
                 if not commit:
                     raise Rollback()
@@ -236,7 +238,7 @@ def owner(path, commit, trace):
             pass
         after = durable(path)
         assert (len(after['objects']) == 1) == commit
-        for table in ('events', 'observations', 'review_cases', 'provider_repairs', 'sync_audit', 'command_attempts'):
+        for table in ('events', 'observations', 'review_cases', 'provider_repairs', 'sync_audit', 'command_receipts'):
             assert len(after[table]) == int(commit), table
         store.save(image('after'))
         assert 'after' in [r[0] for r in durable(path)['objects']]
