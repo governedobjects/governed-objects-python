@@ -541,7 +541,10 @@ def test_import_grant_confers_no_read_or_mutation(receiver):
     after = receiver._store.dump_tables()
     assert receiver.get_object("PO-4821").version == 7
     assert [r.history_position for r in receiver.accepted_history("PO-4821")] == list(range(1, 8))
-    assert {k: v for k, v in after.items() if k != "events"} == {k: v for k, v in before.items() if k != "events"}
+    # Refusals leave audit records (and their sequence counter), nothing else.
+    records = {"events", "audit_events", "sqlite_sequence"}
+    assert {k: v for k, v in after.items() if k not in records} == {k: v for k, v in before.items() if k not in records}
+    assert after["events"] == before["events"]
 
 
 def test_interchange_readback_does_not_use_the_timestamp_ordered_replayer(receiver, monkeypatch):

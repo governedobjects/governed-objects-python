@@ -26,9 +26,11 @@ exportable (PRC-REFUSE-001, AUTH-DISCLOSE-001). Existence is not protected.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
+from governed_objects.domain.validation import holds_only_text, is_text
 from governed_objects.domain.models import Actor, Decision, GovernanceEvent, GovernedObject
 from governed_objects.interchange import (
     ARTIFACT_CONTRACTS,
@@ -40,8 +42,12 @@ from governed_objects.interchange import (
     HISTORY_POSITION_MODEL,
     UNSUPPORTED_SEMANTIC_FEATURE,
 )
-from governed_objects.interchange.importer import ACTION_RECORDED, DUPLICATE_IDENTITY_IN_BUNDLE
+from governed_objects.interchange.importer import (
+    ACTION_RECORDED, BUNDLE_CLOSURE_VIOLATED, DUPLICATE_IDENTITY_IN_BUNDLE,
+)
 from governed_objects.events.replay import bound_type_definition
+from governed_objects.policy.context import AuthorizationContext
+from governed_objects.policy.disclosure import effective_capabilities, protected_fields
 from governed_objects.interchange.types import (
     ACTION_LIFECYCLE,
     ACTION_STATE,
@@ -54,6 +60,7 @@ if TYPE_CHECKING:
     from governed_objects.policy.evaluator import PolicyEvaluator
     from governed_objects.runtime.runtime import GovernedObjectRuntime
     from governed_objects.types.registry import TypeRegistry
+    from governed_objects.types.schema import ObjectTypeDefinition
 
 _EXPORT_STATUS, _EXPORT_SPEC_REVISION = ARTIFACT_CONTRACTS[EXPORT_ARTIFACT_REVISION]
 
@@ -106,6 +113,7 @@ class InterchangeExporter:
         closed: bool,
         include_timestamps: bool = False,
         source_implementation: str | None = None,
+        auth: AuthorizationContext | None = None,
     ) -> dict[str, Any]:
         identities = list(identities)
         if len(set(identities)) != len(identities):
@@ -113,8 +121,26 @@ class InterchangeExporter:
                 DUPLICATE_IDENTITY_IN_BUNDLE,
                 "export selection contains repeated identities",
             )
-        readable = [self._authorize(i, actor) for i in identities]
+        readable = [self._authorize(i, actor, auth) for i in identities]
         objects = [self._export_object(obj, include_timestamps) for obj in readable]
+        # Refused, never repaired: another runtime would not load it.
+        for entry in objects:
+            if not holds_only_text(entry):
+                raise ExportRefused(
+                    UNSUPPORTED_SEMANTIC_FEATURE, "object holds text that is not valid Unicode",
+                    entry["canonical_identity"] if is_text(entry["canonical_identity"]) else None,
+                )
+        if source_implementation and not holds_only_text(source_implementation):
+            raise ExportRefused(UNSUPPORTED_SEMANTIC_FEATURE, "source implementation is not valid Unicode")
+        if closed:
+            selected = set(identities)
+            for entry in objects:
+                if any(r["target"] not in selected for r in entry["relationships"]):
+                    raise ExportRefused(
+                        BUNDLE_CLOSURE_VIOLATED,
+                        "a closed export must select every current relationship target",
+                        entry["canonical_identity"],
+                    )
         manifest: dict[str, Any] = {
             "artifact_status": _EXPORT_STATUS,
             "artifact_revision": EXPORT_ARTIFACT_REVISION,
@@ -142,7 +168,7 @@ class InterchangeExporter:
             manifest["provenance"] = provenance
         return {"manifest": manifest, "objects": objects}
 
-    def _authorize(self, identity: str, actor: Actor) -> GovernedObject:
+    def _authorize(self, identity: str, actor: Actor, auth: AuthorizationContext | None) -> GovernedObject:
         obj = self._runtime.get_object(identity)
         if obj is None:
             raise ExportRefused(NOT_FOUND, "no such object", identity)
@@ -150,9 +176,43 @@ class InterchangeExporter:
         if type_def is None:
             # Read authority cannot be established without the type's policy.
             raise ExportRefused(AUTHORIZATION_DENIED, EXPORT_READ_DENIED, identity)
-        if self._policy.evaluate(actor, "read", obj, type_def).decision != Decision.ALLOW:
+        decision = self._policy.evaluate(
+            actor, "read", obj, type_def,
+            application=auth.application if auth else None,
+            mandate=auth.mandate if auth else None,
+            resolved_mandate=auth.resolved_mandate if auth else None,
+            purpose=auth.purpose if auth else None,
+        )
+        if decision.decision != Decision.ALLOW or not self._wholly_readable(obj, type_def, actor, auth):
             raise ExportRefused(AUTHORIZATION_DENIED, EXPORT_READ_DENIED, identity)
         return obj
+
+    def _wholly_readable(
+        self, obj: GovernedObject, type_def: ObjectTypeDefinition, actor: Actor,
+        auth: AuthorizationContext | None,
+    ) -> bool:
+        """An export is never redacted: everything it would carry, current and
+        historical, must be readable as it stands."""
+        portable = portable_type_of(type_def)
+        images = [(obj.data, obj.state)]
+        for row in self._store.list_accepted_for_object(obj.id):
+            post = row.details.get("accepted_post_image")
+            for holder in (row.details, post if isinstance(post, dict) else {}):
+                if isinstance(holder.get("data"), dict):
+                    images.append((holder["data"], row.new_state or obj.state))
+        carried = set(portable["state_fields"]) if portable is not None else set()
+        carried.update(name for data, _ in images for name in data)
+        if protected_fields(type_def, effective_capabilities(actor, auth)) & carried:
+            return False
+        try:
+            for data, state in images:
+                image = obj.model_copy(deep=True, update={"data": deepcopy(data), "state": state})
+                view = self._runtime.read_shaper.view(image, actor, auth)
+                if view.withheld or view.state_withheld or view.data != data:
+                    return False
+        except Exception:
+            return False
+        return True
 
     def _export_object(self, obj: GovernedObject, include_timestamps: bool) -> dict[str, Any]:
         identity = obj.id
@@ -208,7 +268,8 @@ class InterchangeExporter:
         positioned = self._runtime.accepted_history(identity)
         positioned_ids = {r.event_id for r in positioned}
         read_versions: list[int] = []
-        for row in self._runtime.history(identity):
+        # The ledger only: records of refused requests are not history.
+        for row in self._store.list_ledger_for_object(identity):
             positioned_row = row.event_id in positioned_ids
             candidate = (
                 row.decision == Decision.ALLOW

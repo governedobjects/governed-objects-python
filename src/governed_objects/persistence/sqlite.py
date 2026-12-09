@@ -103,6 +103,31 @@ class SQLiteStore:
             finally:
                 self._observation_transaction_active = False
 
+    @contextmanager
+    def transaction(self):
+        """The caller's write transaction if one is open on this connection,
+        otherwise one of its own."""
+        with self._connection_guard:
+            if self._observation_transaction_active:
+                yield
+            else:
+                with self.observation_transaction():
+                    yield
+
+    @contextmanager
+    def read_snapshot(self):
+        """One revision of the database for several reads: no change commits
+        between the first of them and the end of the block."""
+        with self._connection_guard:
+            self._require_autonomous()
+            self._conn.execute("BEGIN")
+            self._observation_transaction_active = True
+            try:
+                yield
+            finally:
+                self._observation_transaction_active = False
+                self._conn.commit()
+
     def _require_autonomous(self) -> None:
         # Called under the shared guard, before any SQL/DDL or close effects.
         if self._observation_transaction_active or self._conn.in_transaction:
@@ -212,7 +237,42 @@ class SQLiteStore:
             )
             """
         )
+        # Records of refused and conflicting requests, kept apart from accepted
+        # history so that they can be bounded. "overflow" rows count what the
+        # bound dropped; the one with an empty object_id counts what is no
+        # longer attributed to an object, and how many records are held.
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS audit_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                object_id TEXT NOT NULL,
+                overflow INTEGER NOT NULL DEFAULT 0,
+                dropped INTEGER NOT NULL DEFAULT 0,
+                held INTEGER NOT NULL DEFAULT 0,
+                timestamp TEXT NOT NULL,
+                event_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_events_object
+                ON audit_events(object_id, overflow, seq);
+            """
+        )
         self._conn.commit()
+
+    @_connection_locked
+    def update_metadata(self, object_id: str, change) -> GovernedObject | None:
+        """Apply ``change`` to the metadata of the object as it is now. Nothing
+        else of the object is written, so this cannot revert a change made since
+        the caller read it. Returns the resulting object."""
+        with self.transaction():
+            current = self.get(object_id)
+            if current is None:
+                return None
+            metadata = dict(current.metadata)
+            change(metadata)
+            self._conn.execute(
+                "UPDATE objects SET metadata_json = ? WHERE id = ?", (json.dumps(metadata), object_id)
+            )
+            return current.model_copy(update={"metadata": metadata})
 
     # --- Objects ---
 
@@ -400,8 +460,140 @@ class SQLiteStore:
             json.dumps(event.details),
         )
 
+    # --- Audit records of requests that changed nothing ---
+
+    # Longest stored value of one caller-supplied string, and of the details.
+    AUDIT_TEXT = 4096
+    AUDIT_DETAILS = 16384
+    _AUDIT_KEPT_DETAILS = ("deny_reason", "conflict_reason", "expected_version", "actual_version",
+                           "provider_error")
+
+    @_connection_locked
+    def append_audit(self, event: GovernanceEvent, *, per_object: int, total: int) -> None:
+        record = event.model_dump(mode="json", exclude={"history_position", "accepted_at_recorded"})
+        for name, value in record.items():
+            if isinstance(value, str) and len(value) > self.AUDIT_TEXT:
+                record[name] = value[: self.AUDIT_TEXT]
+        details = record["details"]
+        if len(json.dumps(details, default=str)) > self.AUDIT_DETAILS:
+            kept = {k: details[k] for k in self._AUDIT_KEPT_DETAILS if k in details}
+            record["details"] = {**kept, "clipped": True}
+        object_id = record["object_id"]
+        with self.transaction():
+            self._conn.execute(
+                "INSERT INTO audit_events (object_id, timestamp, event_json) VALUES (?, ?, ?)",
+                (object_id, record["timestamp"], json.dumps(record, default=str)),
+            )
+            summary = self._audit_summary()
+            held = summary["held"] + 1
+            # The per-object bound counts the overflow record itself.
+            rows = self._conn.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE object_id = ? AND overflow = 0", (object_id,)
+            ).fetchone()[0]
+            marked = self._overflow_row(object_id) is not None
+            if rows + marked > per_object:
+                excess = rows - max(per_object - 1, 0)
+                self._conn.execute(
+                    "DELETE FROM audit_events WHERE seq IN (SELECT seq FROM audit_events "
+                    "WHERE object_id = ? AND overflow = 0 ORDER BY seq LIMIT ?)",
+                    (object_id, excess),
+                )
+                self._count_dropped(object_id, excess, record["timestamp"])
+                held -= excess
+            while held > total:
+                seq, oldest = self._conn.execute(
+                    "SELECT seq, object_id FROM audit_events WHERE overflow = 0 ORDER BY seq LIMIT 1"
+                ).fetchone()
+                self._conn.execute("DELETE FROM audit_events WHERE seq = ?", (seq,))
+                held -= 1
+                self._count_dropped(oldest, 1, record["timestamp"])
+                # With nothing of an object left, its count joins the general
+                # one, so that overflow records stay bounded too.
+                if oldest and not self._conn.execute(
+                    "SELECT 1 FROM audit_events WHERE object_id = ? AND overflow = 0 LIMIT 1", (oldest,)
+                ).fetchone():
+                    marker = self._overflow_row(oldest)
+                    self._count_dropped("", marker["dropped"], record["timestamp"])
+                    self._conn.execute("DELETE FROM audit_events WHERE seq = ?", (marker["seq"],))
+            self._conn.execute(
+                "UPDATE audit_events SET held = ? WHERE seq = ?", (held, summary["seq"])
+            )
+
+    def _overflow_row(self, object_id: str):
+        return self._conn.execute(
+            "SELECT seq, dropped, held, timestamp FROM audit_events WHERE object_id = ? AND overflow = 1",
+            (object_id,),
+        ).fetchone()
+
+    def _audit_summary(self):
+        row = self._overflow_row("")
+        if row is None:
+            self._conn.execute(
+                "INSERT INTO audit_events (object_id, overflow, timestamp, event_json) "
+                "VALUES ('', 1, '', '')"
+            )
+            row = self._overflow_row("")
+        return row
+
+    def _count_dropped(self, object_id: str, count: int, timestamp: str) -> None:
+        if object_id == "":
+            self._audit_summary()
+        elif self._overflow_row(object_id) is None:
+            self._conn.execute(
+                "INSERT INTO audit_events (object_id, overflow, timestamp, event_json) VALUES (?, 1, ?, '')",
+                (object_id, timestamp),
+            )
+        self._conn.execute(
+            "UPDATE audit_events SET dropped = dropped + ?, timestamp = ? "
+            "WHERE object_id = ? AND overflow = 1",
+            (count, timestamp, object_id),
+        )
+
+    @_connection_locked
+    def audit_dropped(self, object_id: str | None = None) -> int:
+        """How many audit records the bound has dropped: for one object while
+        it still has records, or in all."""
+        if object_id is not None:
+            row = self._overflow_row(object_id) if object_id else None
+            return row["dropped"] if row else 0
+        return self._conn.execute(
+            "SELECT COALESCE(SUM(dropped), 0) FROM audit_events WHERE overflow = 1"
+        ).fetchone()[0]
+
+    def _audit_events(self, object_id: str | None = None) -> list[GovernanceEvent]:
+        query = "SELECT object_id, overflow, dropped, timestamp, event_json FROM audit_events"
+        if object_id is None:
+            rows = self._conn.execute(query + " ORDER BY seq").fetchall()
+        else:
+            rows = self._conn.execute(query + " WHERE object_id = ? ORDER BY seq", (object_id,)).fetchall()
+        events = []
+        for row in rows:
+            if not row["overflow"]:
+                events.append(GovernanceEvent.model_validate(json.loads(row["event_json"])))
+            elif row["dropped"]:
+                when = datetime.fromisoformat(row["timestamp"])
+                events.append(GovernanceEvent(
+                    event_id=f"audit-overflow:{row['object_id']}",
+                    timestamp=when if when.tzinfo else when.replace(tzinfo=UTC),
+                    object_id=row["object_id"], object_type="", actor_id="runtime",
+                    actor_type=ActorType.SERVICE.value, action="audit_overflow", decision=Decision.DENY,
+                    event_type="audit.overflow", reason="older audit records were dropped",
+                    details={"dropped": row["dropped"]},
+                ))
+        return events
+
     @_connection_locked
     def list_for_object(self, object_id: str) -> list[GovernanceEvent]:
+        """Accepted history and audit records together, by time."""
+        return sorted(
+            self.list_ledger_for_object(object_id) + self._audit_events(object_id),
+            key=lambda e: e.timestamp.isoformat(),
+        )
+
+    @_connection_locked
+    def list_ledger_for_object(self, object_id: str) -> list[GovernanceEvent]:
+        """The event ledger alone: accepted changes and reads, plus whatever
+        audit rows an earlier release wrote there."""
         rows = self._conn.execute(
             "SELECT * FROM events WHERE object_id = ? ORDER BY timestamp",
             (object_id,),
@@ -421,7 +613,10 @@ class SQLiteStore:
     @_connection_locked
     def list_all_events(self) -> list[GovernanceEvent]:
         rows = self._conn.execute("SELECT * FROM events ORDER BY timestamp").fetchall()
-        return [self._row_to_event(r) for r in rows]
+        return sorted(
+            [self._row_to_event(r) for r in rows] + self._audit_events(),
+            key=lambda e: e.timestamp.isoformat(),
+        )
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> GovernanceEvent:
@@ -482,6 +677,8 @@ class SQLiteStore:
         events: list[GovernanceEvent],
         relationships: list[Relationship],
         record: dict[str, Any],
+        *,
+        admit=None,
     ) -> None:
         """Write a fully validated import in ONE transaction: the objects, their
         accepted history rows (positions and versions exactly as given), their
@@ -490,6 +687,8 @@ class SQLiteStore:
         rolled back and :class:`IdentityAlreadyExists` or the error propagates."""
         conn = self._conn
         with self.observation_transaction():
+            if admit is not None:
+                admit()
             present = [o.id for o in objects if self._identity_present(o.id)]
             if present:
                 raise IdentityAlreadyExists(present)
@@ -556,6 +755,16 @@ class SQLiteStore:
         )
 
     @_connection_locked
+    @_connection_locked
+    def was_restored(self, identity: str) -> bool:
+        """Whether this identity entered the store by restoration. The import
+        record is written in the same transaction as the restored object."""
+        return self._conn.execute(
+            "SELECT 1 FROM interchange_imports, json_each(record_json, '$.identities') "
+            "WHERE json_each.value = ? LIMIT 1",
+            (identity,),
+        ).fetchone() is not None
+
     def list_imports(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT record_json FROM interchange_imports ORDER BY rowid"

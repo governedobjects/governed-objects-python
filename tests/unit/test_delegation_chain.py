@@ -19,7 +19,9 @@ from governed_objects.interchange import (
 from governed_objects.observations.models import ExternalObservation, FieldChange, ObservationDecision
 from governed_objects.providers.binding import ProviderBinding
 from governed_objects.registration.service import RegistrationRefused
-from tests.fixtures.delegation import CAPS, DELEGATE, NOW, OWNER, WORKER, build, session, snapshot
+from tests.fixtures.delegation import (
+    CAPS, DELEGATE, NOW, OWNER, WORKER, build, recorded_denials, session, snapshot,
+)
 
 SIGNAL = ['signal.finish', 'signal.read']
 
@@ -95,7 +97,9 @@ def test_parent_link_cannot_be_cut_and_the_child_follows_its_parent(rt, in_data)
     refused(rt, RemoveRelationship('child', 'derived_from', 'p'), DELEGATE)
     assert rt.mandates.revoke('p', actor=OWNER) is not None
     result = finish(rt, 'child', WORKER)
-    assert result.decision == 'DENY' and result.deny_reason == 'PARENT_MANDATE_REVOKED'
+    # Under a revoked chain the requester cannot read the target either.
+    assert result.decision == 'DENY' and result.deny_reason == 'READ_NOT_AUTHORIZED'
+    assert recorded_denials(rt, 'a', 'finish')[-1:] == ['PARENT_MANDATE_REVOKED']
 
 
 STRUCTURAL = {
@@ -149,7 +153,8 @@ def test_unauthorized_requester_learns_only_of_the_authorization_denial(rt):
     declare(rt, 'p', OWNER, DELEGATE)
     outsider = OWNER.model_copy(update={'id': 'outsider', 'capabilities': []})
     result = change(rt, RemoveRelationship('p', 'delegated_to', 'delegate'), outsider)
-    assert result.deny_reason == 'ACTOR_CAPABILITY_MISSING'
+    assert (result.outcome_category, result.deny_reason) == ('AUTHORIZATION_DENIED', 'READ_NOT_AUTHORIZED')
+    assert recorded_denials(rt, 'p', 'remove_relationship')[-1:] == ['ACTOR_CAPABILITY_MISSING']
 
 
 # --- scope relationships may only narrow -------------------------------------
@@ -178,16 +183,21 @@ def test_concurrent_narrowing_removals_cannot_combine_into_unrestricted_scope(rt
     declare(rt, 'p', OWNER, DELEGATE, scoped_to=('a', 'b'))
     admit = rt._validate_mandate_candidate
     pending = [RemoveRelationship('p', 'scoped_to', 'b')]
+    inner = []
 
     def admit_then_interleave(*args, **kwargs):
         outcome = admit(*args, **kwargs)
         if pending:
-            assert rt.execute(pending.pop(), actor=OWNER).decision == 'ALLOW'
+            inner.append(rt.execute(pending.pop(), actor=OWNER).decision)
         return outcome
 
     monkeypatch.setattr(rt, '_validate_mandate_candidate', admit_then_interleave)
     result = rt.execute(RemoveRelationship('p', 'scoped_to', 'a'), actor=OWNER)
-    assert result.decision == 'CONFLICT'
+    # The removal under way holds the mandate, so the other is told to retry.
+    assert (result.decision, inner) == ('ALLOW', ['CONFLICT'])
+    assert read(rt, 'p', DELEGATE, 'c').decision == 'DENY'
+    # The retry would leave no scope at all, and is refused.
+    assert rt.execute(RemoveRelationship('p', 'scoped_to', 'b'), actor=OWNER).decision == 'DENY'
     assert read(rt, 'p', DELEGATE, 'c').decision == 'DENY'
 
 

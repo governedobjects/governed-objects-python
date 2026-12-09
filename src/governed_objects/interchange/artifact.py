@@ -20,6 +20,7 @@ UNSUPPORTED_SEMANTIC_FEATURE. Receiver semantics are the importer's job.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from governed_objects.interchange import (
@@ -27,7 +28,9 @@ from governed_objects.interchange import (
     ARTIFACT_REVISION_V2,
     IMPORT_ARTIFACT_REVISIONS,
 )
+from governed_objects.limits import Limits
 from governed_objects.interchange.importer import (
+    IMPORT_LIMIT_EXCEEDED,
     MALFORMED_ARTIFACT,
     STATE_NOT_VALID_FOR_TYPE,
     UNSUPPORTED_SEMANTIC_FEATURE,
@@ -222,7 +225,74 @@ def _object(raw: Any, index: int) -> ImportObject:
     )
 
 
-def decode_artifact(text: str) -> ImportBundle:
+# A string (possibly unterminated), a bracket, or a number or literal name. The
+# repeats inside a string are possessive: otherwise the matcher keeps state for
+# every escape, many times the size of the text.
+_SHAPE = re.compile(r'''"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[\[\]{}]|[^ \t\n\r,:\[\]{}"]+''', re.DOTALL)
+_COLON = re.compile(r"[ \t\n\r]*:")
+
+
+def _check_shape(text: str, limits: Limits) -> None:
+    """Bound what decoding would build, before building any of it: count the
+    JSON values (not member names), the objects and lists, and their nesting.
+    It does not validate; what it lets through is parsed and checked."""
+
+    def over(name: str, what: str) -> ImportRefused:
+        return _refuse(f"artifact {what} exceed {name} ({getattr(limits, name)})", code=IMPORT_LIMIT_EXCEEDED)
+
+    values = containers = depth = 0
+    for match in _SHAPE.finditer(text):
+        first = text[match.start()]
+        if first in "]}":
+            depth -= 1
+            continue
+        if first in "[{":
+            depth += 1
+            containers += 1
+            if depth > limits.max_artifact_depth:
+                raise over("max_artifact_depth", "levels of nesting")
+            if containers > limits.max_artifact_containers:
+                raise over("max_artifact_containers", "objects and lists")
+        elif first == '"' and _COLON.match(text, match.end()):
+            continue
+        values += 1
+        if values > limits.max_artifact_values:
+            raise over("max_artifact_values", "values")
+
+
+# An escaped backslash or a whole surrogate pair, passed over, or (group 1) half
+# of a pair on its own, which would decode to something that is not text.
+_ESCAPES = re.compile(
+    r"\\(?:\\|u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|(u[dD][89a-fA-F][0-9a-fA-F]{2}))")
+
+
+def _bounded_text(text: Any, limits: Limits) -> str:
+    """The artifact as text of at most max_bundle_bytes of valid UTF-8."""
+    too_long = _refuse(
+        f"artifact bytes exceed max_bundle_bytes ({limits.max_bundle_bytes})", code=IMPORT_LIMIT_EXCEEDED)
+    if isinstance(text, (str, bytes, bytearray)) and len(text) > limits.max_bundle_bytes:
+        raise too_long
+    try:
+        if isinstance(text, str):
+            if len(text.encode("utf-8")) > limits.max_bundle_bytes:
+                raise too_long
+        elif isinstance(text, (bytes, bytearray)):
+            text = bytes(text).decode("utf-8")
+        else:
+            raise _refuse("artifact is not text")
+    except UnicodeError:
+        raise _refuse("artifact is not valid UTF-8") from None
+    if any(match.group(1) for match in _ESCAPES.finditer(text)):
+        raise _refuse("artifact escapes half of a surrogate pair")
+    return text
+
+
+def decode_artifact(text: str | bytes, *, limits: Limits | None = None) -> ImportBundle:
+    """Decode artifact text within ``limits`` (the defaults unless given; pass
+    ``runtime.limits`` to apply a host's). Authorize the uploader first."""
+    limits = limits or Limits()
+    text = _bounded_text(text, limits)
+    _check_shape(text, limits)
     try:
         doc = json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
     except ImportRefused:

@@ -43,6 +43,7 @@ AUTH_DENY_REASONS = frozenset(
         DenyReason.DELEGATION_DEPTH_EXCEEDED,
         DenyReason.APPLICATION_UNKNOWN,
         DenyReason.CONSTRAINT_VIOLATION,
+        DenyReason.GOVERNANCE_UNRESOLVED,
     }
 )
 

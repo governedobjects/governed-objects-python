@@ -23,3 +23,10 @@ class TraversalResult(BaseModel):
     object: GovernedObject
     depth: int
     path: list[TraversalStep] = Field(default_factory=list)
+
+
+class Traversal(list):
+    """The results of one traversal. ``truncated`` is true when a limit of the
+    runtime left out something the requester asked for and could read."""
+
+    truncated: bool = False

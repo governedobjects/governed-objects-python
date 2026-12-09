@@ -230,8 +230,10 @@ def test_cs2_cs3_outsider_mutation_is_token_and_state_independent(po, mutation):
         assert _canonical(po, "PO-1") == before
     assert len(outcomes) == 1
     [(category, deny_reason, reason)] = outcomes
-    assert category == "AUTHORIZATION_DENIED" and deny_reason == "ACTOR_CAPABILITY_MISSING"
-    assert "missing capabilities" in reason
+    assert category == "AUTHORIZATION_DENIED" and deny_reason == "READ_NOT_AUTHORIZED"
+    assert reason == "access denied"
+    recorded = [e.details.get("deny_reason") for e in po.history("PO-1") if e.decision == Decision.DENY]
+    assert recorded and set(recorded) == {"ACTOR_CAPABILITY_MISSING"}
 
 
 def test_cs3_invalid_and_valid_transition_have_same_outsider_outcome(po):

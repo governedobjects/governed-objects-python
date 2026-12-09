@@ -7,7 +7,9 @@ import pytest
 from governed_objects.domain.command import AddRelationship, CreateObject, RemoveRelationship, TransitionState
 from governed_objects.domain.command_context import CommandContext
 from governed_objects.policy.context import AuthorizationContext
-from tests.fixtures.delegation import CAPS, DELEGATE, OWNER, WORKER, build, session, snapshot
+from tests.fixtures.delegation import (
+    CAPS, DELEGATE, OWNER, WORKER, build, recorded_denials, session, snapshot,
+)
 
 ALL = CAPS
 CHAIN = (('g', OWNER, DELEGATE, None), ('p', DELEGATE, WORKER, 'g'), ('child', WORKER, DELEGATE, 'p'))
@@ -59,8 +61,16 @@ COMMANDS = {
 def test_every_principals_constraint_applies_to_commands(rt, mandate, requester, principal, name, handler):
     constrain(rt, principal, handler)
     before = snapshot(rt)
-    result = session(rt, mandate, actor=requester, purpose=None).execute(COMMANDS[name]())
-    assert result.decision == 'DENY' and result.deny_reason == 'CONSTRAINT_VIOLATION', result.reason
+    command = COMMANDS[name]()
+    result = session(rt, mandate, actor=requester, purpose=None).execute(command)
+    assert (result.decision, result.outcome_category) == ('DENY', 'AUTHORIZATION_DENIED'), result.reason
+    if name == 'create':
+        assert result.deny_reason == 'CONSTRAINT_VIOLATION', result.reason
+    else:
+        # The constraint also refuses the read, so the requester gets the one
+        # answer a non-reader gets; the audit trail keeps the cause.
+        assert result.deny_reason == 'READ_NOT_AUTHORIZED', result.reason
+        assert recorded_denials(rt, 'a', command.action)[-1:] == ['CONSTRAINT_VIOLATION']
     assert snapshot(rt) == before
 
 

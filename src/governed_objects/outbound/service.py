@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
@@ -11,13 +13,18 @@ from governed_objects.adapters.context import AdapterContext
 from governed_objects.adapters.registry import AdapterRegistry
 from governed_objects.authority.rules import AuthorityMode, AuthorityRuleResolver
 from governed_objects.domain.models import GovernedObject
+from governed_objects.domain.validation import holds_only_text
 from governed_objects.outbound.models import (
     ProviderRepairPlan,
     ProviderRepairRequest,
     ProviderRepairResult,
     RepairStatus,
 )
+from governed_objects.observations.store import ObservationStore
 from governed_objects.outbound.store import RepairStore
+from governed_objects.persistence.reservations import (
+    EFFECT, EFFECT_NOT_COMMITTED, EFFECT_UNKNOWN, ChangeReservations,
+)
 from governed_objects.persistence.sqlite import SQLiteStore
 from governed_objects.providers.binding import ProviderBinding
 from governed_objects.providers.projection import ProviderProjection
@@ -43,13 +50,20 @@ class OutboundReconciliationService:
         providers: ProviderRegistry,
         type_registry: TypeRegistry,
         repair_store: RepairStore | None = None,
+        *,
+        observations: ObservationStore | None = None,
+        resolves: Callable[[GovernedObject], bool] | None = None,
+        reservations: ChangeReservations | None = None,
     ) -> None:
+        self._reservations = reservations or ChangeReservations(store, lease_seconds=60.0, wait_seconds=5.0)
         self._store = store
         self._adapters = adapters
         self._providers = providers
         self._types = type_registry
         self._authority = AuthorityRuleResolver(type_registry)
         self._repairs = repair_store or RepairStore(store)
+        self._observations = observations
+        self._resolves = resolves or (lambda obj: not store.was_restored(obj.id))
 
     @property
     def repair_store(self) -> RepairStore:
@@ -66,6 +80,11 @@ class OutboundReconciliationService:
         stored, provider_view, binding, projection, token, provider_version = self._load_views(object_id, context)
         if stored is None or binding is None or provider_view is None:
             return None
+        if not self._resolves(stored):
+            raise ProviderProjectionUnsupported("GOVERNANCE_UNRESOLVED")
+        if fields is not None:
+            for field_name in fields:
+                self._require_canonical_authority(stored, field_name)
 
         changes: dict[str, Any] = {}
         repair_fields: list[str] = []
@@ -123,6 +142,8 @@ class OutboundReconciliationService:
         stored = self._store.get(plan.object_id)
         if stored is None:
             return self._fail(plan, RepairStatus.PROVIDER_NOT_FOUND, "OBJECT_NOT_FOUND")
+        if not self._resolves(stored):
+            return self._fail(plan, RepairStatus.UNSUPPORTED_PROVIDER, "GOVERNANCE_UNRESOLVED")
 
         if stored.version != plan.canonical_expected_version:
             return self._conflict(
@@ -145,6 +166,8 @@ class OutboundReconciliationService:
             return self._fail(plan, RepairStatus.REJECTED_TAMPER, "REPAIR_BINDING_MISMATCH")
 
         try:
+            for field_name in plan.changes:
+                self._require_canonical_authority(stored, field_name)
             projection, token = self._resolve_projection(stored, binding.provider_name, operation="patch")
             if token != plan.projection_token:
                 raise ProviderProjectionUnsupported("PROVIDER_CONFIGURATION_CHANGED")
@@ -180,6 +203,19 @@ class OutboundReconciliationService:
         except ProviderProjectionUnsupported as exc:
             return self._fail(plan, RepairStatus.UNSUPPORTED_PROVIDER, str(exc))
 
+        # The canonical object is held while the provider is written.
+        with self._reservations.reserve(plan.object_id, initiated_by, "provider_repair", EFFECT) as lease:
+            if lease is None:
+                return self._fail(plan, RepairStatus.CANONICAL_CONFLICT, "CANONICAL_CONFLICT")
+            return self._apply_reserved(
+                plan, lease, stored, binding, token, provider, projection, already_in_sync,
+                actual_provider_version, initiated_by, simulate_outcome_unknown,
+            )
+
+    def _apply_reserved(
+        self, plan, lease, stored, binding, token, provider, projection, already_in_sync,
+        actual_provider_version, initiated_by, simulate_outcome_unknown,
+    ) -> ProviderRepairResult:
         # Re-resolve after provider/converter calls, before any requested/write effect.
         live = self._store.get(plan.object_id)
         if live is None or live.version != plan.canonical_expected_version:
@@ -189,6 +225,10 @@ class OutboundReconciliationService:
         if not self._changes_match_canonical(live, plan.changes):
             return self._fail(plan, RepairStatus.REJECTED_TAMPER, "REPAIR_VALUES_NOT_CANONICAL")
         try:
+            if not self._resolves(live):
+                raise ProviderProjectionUnsupported("GOVERNANCE_UNRESOLVED")
+            for field_name in plan.changes:
+                self._require_canonical_authority(live, field_name)
             _, live_token = self._resolve_projection(live, binding.provider_name, operation="patch")
             if live_token != token or self._providers.get(plan.provider_name) is not provider:
                 raise ProviderProjectionUnsupported("PROVIDER_CONFIGURATION_CHANGED")
@@ -236,6 +276,8 @@ class OutboundReconciliationService:
             self._repairs.save_repair(result, initiated_by=initiated_by)
             return result
 
+        if not self._reservations.holds(lease):
+            return self._fail(plan, RepairStatus.CANONICAL_CONFLICT, "CANONICAL_CONFLICT")
         try:
             updated = provider.apply_patch(
                 plan.external_id,
@@ -253,6 +295,7 @@ class OutboundReconciliationService:
                 initiated_by=initiated_by,
             )
         except ProviderOutcomeUnknown as exc:
+            self._reservations.abandon(lease, EFFECT_UNKNOWN, "provider outcome unknown")
             result = ProviderRepairResult(
                 object_id=plan.object_id,
                 repair_id=plan.plan_id,
@@ -270,7 +313,12 @@ class OutboundReconciliationService:
             return result
         except ProviderError as exc:
             return self._fail(plan, RepairStatus.PROVIDER_UNAVAILABLE, exc.code)
+        except BaseException as exc:
+            self._reservations.abandon(lease, EFFECT_UNKNOWN, type(exc).__name__)
+            raise
 
+        if not self._reservations.holds(lease):
+            self._reservations.abandon(lease, EFFECT_NOT_COMMITTED, "reservation expired")
         try:
             new_provider_version = projection.version(updated)
         except ProviderProjectionUnsupported:
@@ -303,6 +351,21 @@ class OutboundReconciliationService:
         )
         return result
 
+    def _require_canonical_authority(self, obj: GovernedObject, field_name: str) -> None:
+        """A provider is overwritten only where the canonical value is
+        authoritative: by the type's rule for the field, or because the latest
+        review of the field kept the value the object still holds."""
+        if self._authority.mode_for_field(obj.type, field_name) == AuthorityMode.CANONICAL_AUTHORITATIVE:
+            return
+        case = None
+        if self._observations is not None:
+            case = self._observations.latest_review_case(obj.id, field_name)
+        if case is not None and case.get("resolution") == "KEEP_CANONICAL":
+            current = obj.state if field_name == "state" else obj.data.get(field_name)
+            if json.dumps(current, sort_keys=True) == json.dumps(json.loads(case["canonical_value"]), sort_keys=True):
+                return
+        raise ProviderProjectionUnsupported("FIELD_NOT_CANONICAL_AUTHORITATIVE")
+
     def replace_provider(
         self,
         object_id: str,
@@ -311,39 +374,36 @@ class OutboundReconciliationService:
         new_external_id: str,
         context: AdapterContext,
     ) -> dict[str, Any]:
-        stored = self._store.get(object_id)
-        if stored is None:
-            raise KeyError(f"object not found: {object_id}")
+        if not holds_only_text((object_id, new_provider_name, new_external_id)):
+            raise ProviderProjectionUnsupported("INVALID_TEXT")
+        with self._reservations.reserve(object_id, "system", "provider_replacement", EFFECT) as lease:
+            if lease is None:
+                raise ProviderConflict("OBJECT_CHANGE_IN_PROGRESS")
+            stored = self._store.get(object_id)
+            if stored is None:
+                raise KeyError(f"object not found: {object_id}")
+            if not self._resolves(stored):
+                raise ProviderProjectionUnsupported("GOVERNANCE_UNRESOLVED")
 
-        old_binding = ProviderBinding.from_metadata(stored.metadata)
-        projection, token = self._resolve_projection(stored, new_provider_name, operation="create")
-        provider = self._providers.get(new_provider_name)
-        caps = projection.capabilities
-        projection_gaps: list[str] = []
-        canonical_fields = frozenset(stored.data.keys()) | {"state"}
-        projection_gaps = sorted(caps.projection_gaps(canonical_fields))
-        if self._resolve_projection(stored, new_provider_name, operation="create")[1] != token:
-            raise ProviderProjectionUnsupported("PROVIDER_CONFIGURATION_CHANGED")
-        provider.create_from_canonical(new_external_id, dict(stored.data), stored.state)
-
-        live = self._store.get(object_id)
-        if live is None:
-            raise ProviderOutcomeUnknown("CANONICAL_OBJECT_UNAVAILABLE_AFTER_PROVIDER_CREATE")
-        if ProviderBinding.from_metadata(live.metadata) != old_binding:
-            raise ProviderOutcomeUnknown("PROVIDER_BINDING_CHANGED_DURING_CREATE")
-        metadata = dict(live.metadata)
-        if old_binding:
-            metadata["detached_from"] = old_binding.model_dump(exclude_none=True)
-        metadata["provider_binding"] = ProviderBinding(
-            provider_type=projection.provider_type,
-            provider_name=new_provider_name,
-            external_id=new_external_id,
-        ).to_metadata()["provider_binding"]
-        if projection_gaps:
-            metadata["provider_projection_gaps"] = projection_gaps
-
-        updated = live.model_copy(update={"metadata": metadata})
-        self._store.save(updated)
+            old_binding = ProviderBinding.from_metadata(stored.metadata)
+            projection, token = self._resolve_projection(stored, new_provider_name, operation="create")
+            provider = self._providers.get(new_provider_name)
+            caps = projection.capabilities
+            projection_gaps: list[str] = []
+            canonical_fields = frozenset(stored.data.keys()) | {"state"}
+            projection_gaps = sorted(caps.projection_gaps(canonical_fields))
+            if self._resolve_projection(stored, new_provider_name, operation="create")[1] != token:
+                raise ProviderProjectionUnsupported("PROVIDER_CONFIGURATION_CHANGED")
+            if not self._reservations.holds(lease):
+                raise ProviderConflict("OBJECT_CHANGE_IN_PROGRESS")
+            try:
+                provider.create_from_canonical(new_external_id, dict(stored.data), stored.state)
+                self._bind_replacement(
+                    lease, stored, old_binding, projection, new_provider_name, new_external_id,
+                    projection_gaps)
+            except BaseException as exc:
+                self._reservations.abandon(lease, EFFECT_UNKNOWN, type(exc).__name__)
+                raise
 
         self._repairs.append_sync_event(
             object_id=object_id,
@@ -360,6 +420,32 @@ class OutboundReconciliationService:
             "new_external_id": new_external_id,
             "projection_gaps": projection_gaps,
         }
+
+    def _bind_replacement(
+        self, lease, stored, old_binding, projection, new_provider_name, new_external_id, projection_gaps,
+    ) -> None:
+        """Record the new binding, on the object as it is now."""
+        with self._store.transaction():
+            live = self._store.get(stored.id)
+            if live is None:
+                raise ProviderOutcomeUnknown("CANONICAL_OBJECT_UNAVAILABLE_AFTER_PROVIDER_CREATE")
+            if ProviderBinding.from_metadata(live.metadata) != old_binding:
+                raise ProviderOutcomeUnknown("PROVIDER_BINDING_CHANGED_DURING_CREATE")
+            if live.version != stored.version or not self._reservations.holds(lease):
+                raise ProviderOutcomeUnknown("CANONICAL_CHANGED_DURING_CREATE")
+
+            def bind(metadata: dict) -> None:
+                if old_binding:
+                    metadata["detached_from"] = old_binding.model_dump(exclude_none=True)
+                metadata["provider_binding"] = ProviderBinding(
+                    provider_type=projection.provider_type,
+                    provider_name=new_provider_name,
+                    external_id=new_external_id,
+                ).to_metadata()["provider_binding"]
+                if projection_gaps:
+                    metadata["provider_projection_gaps"] = projection_gaps
+
+            self._store.update_metadata(stored.id, bind)
 
     def _load_views(
         self, object_id: str, context: AdapterContext
@@ -435,20 +521,19 @@ class OutboundReconciliationService:
     def _record_repair_echo(
         self, stored: GovernedObject, repair_id: str, provider_version: str
     ) -> None:
-        current = self._store.get(stored.id)
-        if current is None or ProviderBinding.from_metadata(current.metadata) != ProviderBinding.from_metadata(stored.metadata):
-            return
-        stored = current
-        meta = dict(stored.metadata)
-        meta["_provider_repair_echo"] = {
-            "repair_id": repair_id,
-            "provider_version": provider_version,
-        }
-        sync = dict(meta.get("_sync_state") or {})
-        sync["last_applied_provider_version"] = provider_version
-        sync["last_seen_provider_version"] = provider_version
-        meta["_sync_state"] = sync
-        self._store.save(stored.model_copy(update={"metadata": meta}))
+        def echo(meta: dict) -> None:
+            if ProviderBinding.from_metadata(meta) != ProviderBinding.from_metadata(stored.metadata):
+                return
+            meta["_provider_repair_echo"] = {
+                "repair_id": repair_id,
+                "provider_version": provider_version,
+            }
+            sync = dict(meta.get("_sync_state") or {})
+            sync["last_applied_provider_version"] = provider_version
+            sync["last_seen_provider_version"] = provider_version
+            meta["_sync_state"] = sync
+
+        self._store.update_metadata(stored.id, echo)
 
     def _conflict(
         self,

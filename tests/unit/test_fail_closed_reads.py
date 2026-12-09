@@ -103,7 +103,7 @@ def env(request, tmp_path):
     providers.register(provider)
     adapter = AdapterSpy(provider)
     applications = ApplicationRegistry()
-    applications.register(ApplicationDefinition("full", "full", capabilities=frozenset({SECRET, PUBLIC})))
+    applications.register(ApplicationDefinition("full", "full", capabilities=frozenset({SECRET, PUBLIC, "test.secret.field"})))
     applications.register(ApplicationDefinition("empty", "empty"))
     owner = actor(["test.write", SECRET, PUBLIC, "test.secret.field"])
     principal = owner.model_copy(update={'id': 'principal'})
@@ -228,7 +228,7 @@ def test_supported_positive_partial_field_missing_and_provider_failure_controls(
     assert partial.decision == Decision.ALLOW and partial.data == {"public": "visible"}
     assert partial.reason == "partial read"
     denied_field = env.rt.execute(ReadObject("target", fields=["secret"]), actor=reader)
-    assert denied_field.deny_reason is None and denied_field.reason == "access denied" and denied_field.outcome_category == "SEMANTICALLY_INVALID"
+    assert denied_field.deny_reason == "READ_NOT_AUTHORIZED" and denied_field.reason == "access denied" and denied_field.outcome_category == "AUTHORIZATION_DENIED"
     missing_field = env.rt.execute(ReadObject("target", fields=["unknown"]), actor=reader)
     assert missing_field.outcome_category == "ACCEPTED" and missing_field.data == {}
     missing = env.rt.execute(ReadObject("absent"), actor=reader)
@@ -265,7 +265,7 @@ def test_supported_current_bounds_positive_controls(env, bound):
         context = CommandContext(application_id="full")
     else:
         env.store.save(GovernedObject(id="mandate", type="DelegatedMandate", state="active", data={
-            "capabilities": [SECRET, PUBLIC], "scope": {"object_ids": ["target"]}, "purposes": ["approved"]}))
+            "capabilities": [SECRET, PUBLIC, "test.secret.field"], "scope": {"object_ids": ["target"]}, "purposes": ["approved"]}))
         env.store.add(Relationship(source_id="mandate", relation="delegated_by", target_id="principal", metadata={'source': 'canonical'}))
         env.store.add(Relationship(source_id="mandate", relation="delegated_to", target_id="requester", metadata={'source': 'canonical'}))
         context = CommandContext(application_id="full", mandate_id="mandate", purpose="approved")
@@ -308,8 +308,9 @@ def test_shared_shaping_never_uses_replacement_permission(env, monkeypatch):
     monkeypatch.setattr(env.rt._policy, "evaluate", lambda *a, **k: pytest.fail("replacement policy used for diagnostic permission"))
     before = snapshot(env)
     result = env.rt.execute(AddRelationship("target", "link", "other"), actor=requester)
-    assert result.decision == Decision.DENY and result.outcome_category == "SEMANTICALLY_INVALID"
-    assert result.deny_reason == "TYPE_VERSION_UNSUPPORTED"  # unrelated admission/classification preserved
+    # Add relationship authorizes ahead of type-version support, like remove and transition.
+    assert result.decision == Decision.DENY and result.outcome_category == "AUTHORIZATION_DENIED"
+    assert result.deny_reason == "READ_NOT_AUTHORIZED"
     assert result.object_version is None and result.actual_version is None and result.previous_state is None and result.new_state is None
     assert result.data == {} and result.events == [] and snapshot(env) == before
     raw = CommandResult(decision=Decision.DENY, action="update", deny_reason="STATE_INVALID", data={"secret": "protected"},

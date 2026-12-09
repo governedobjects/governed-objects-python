@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from governed_objects.agent.session import GovernedAgentSession
 from governed_objects.domain.command import TransitionState
 from governed_objects.domain.models import Decision
 from governed_objects.policy.context import AuthorizationContextError
+from governed_objects.query.service import QueryRefused
 from governed_objects.llm.model import ToolCall, ToolDefinition
 from governed_objects.llm.tools.registry import is_registered_tool, tool_definitions
 from governed_objects.llm.tools.results import ToolResult
@@ -64,6 +66,8 @@ class GovernedAgentTools:
         }[tool_call.name]
         try:
             return handler(tool_call)
+        except QueryRefused as refused:
+            return replace(self._schema_error(tool_call, str(refused)), reason=refused.code)
         except AuthorizationContextError:
             return ToolResult(
                 tool_call_id=tool_call.id,
@@ -115,9 +119,11 @@ class GovernedAgentTools:
                 object_id=parsed.object_id,
                 message="Object unavailable or access denied.",
             )
-        stored = self._session._runtime.get_object(parsed.object_id)
-        state = stored.state if stored else result.new_state
-        version = stored.version if stored else result.object_version
+        shaped = self._session._runtime.materialize(
+            parsed.object_id, self._session.actor, auth=self._session.auth
+        )
+        state = shaped.state if shaped else None
+        version = shaped.version if shaped else result.object_version
         return ToolResult(
             tool_call_id=tool_call.id,
             tool_name=tool_call.name,

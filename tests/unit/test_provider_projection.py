@@ -340,11 +340,14 @@ def test_synchronization_metadata_never_overwrites_independent_acceptance(scenar
     def write(*args, **kwargs):
         result = original(*args, **kwargs)
         outcome = scenario.runtime.execute(TransitionState("cell", "close"), actor=writer)
-        assert outcome.decision == Decision.ALLOW
-        accepted.append(snapshot(scenario))
+        # Held while the provider is written: told to retry.
+        assert outcome.decision == Decision.CONFLICT
         return result
     monkeypatch.setattr(scenario.provider, "apply_patch", write)
     assert scenario.runtime.apply_repair(plan).status == RepairStatus.APPLIED
+    assert scenario.runtime.execute(TransitionState("cell", "close"), actor=writer).decision == Decision.ALLOW
+    accepted.append(snapshot(scenario))
+    scenario.store.update_metadata("cell", lambda meta: meta.pop("_provider_repair_echo", None))
     after = snapshot(scenario)
     assert after["object"] | {"metadata": accepted[0]["object"]["metadata"]} == accepted[0]["object"]
     assert after["history"] == accepted[0]["history"] and after["high_water"] == accepted[0]["high_water"]

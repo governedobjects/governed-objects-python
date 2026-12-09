@@ -11,6 +11,7 @@ from uuid import uuid4
 from governed_objects.adapters.context import AdapterContext
 from governed_objects.adapters.registry import AdapterRegistry
 from governed_objects.authority.rules import AuthorityMode, AuthorityRuleResolver
+from governed_objects.domain.validation import holds_only_text, is_text
 from governed_objects.domain.models import ActorType, Decision, GovernedObject, GovernanceEvent
 from governed_objects.events.replay import bound_type_definition
 from governed_objects.observations.models import (
@@ -39,7 +40,10 @@ class ObservationIngestionService:
                  rel_sync: RelationshipSyncService | None = None,
                  adapters: AdapterRegistry | None = None,
                  adapter_context: AdapterContext | None = None,
-                 outbound: Any | None = None) -> None:
+                 outbound: Any | None = None,
+                 resolves: Any | None = None,
+                 reservations: Any | None = None) -> None:
+        self._reservations = reservations
         self._store = store
         self._types = type_registry
         self._authority = AuthorityRuleResolver(type_registry)
@@ -48,6 +52,9 @@ class ObservationIngestionService:
         self._adapters = adapters
         self._adapter_context = adapter_context
         self._outbound = outbound
+        # Whether an object's governance reference, where one must resolve, does
+        # so now. With no governance to ask, a restored object's does not.
+        self._resolves = resolves or (lambda obj: not store.was_restored(obj.id))
 
     @property
     def observation_store(self) -> ObservationStore:
@@ -58,11 +65,17 @@ class ObservationIngestionService:
         return ObservationResult(observation_id=observation_id, decision=ObservationDecision.REJECT, reason=reason)
 
     def ingest(self, observation: ExternalObservation) -> ObservationResult:
+        # Refused before anything is looked up or recorded under it.
+        if not holds_only_text(observation.model_dump()):
+            return self._refusal(observation.id if is_text(observation.id) else "", "CANDIDATE_INVALID")
+        self._wait_for(observation.object_id)
         obj = self._store.get(observation.object_id)
         if obj is None:
             return self._finalize(observation, self._refusal(observation.id, "OBJECT_NOT_FOUND"))
         if bound_type_definition(self._types, obj) is None:
             return self._refusal(observation.id, "TYPE_VERSION_UNSUPPORTED")
+        if not self._resolves(obj):
+            return self._refusal(observation.id, "GOVERNANCE_UNRESOLVED")
         observation = observation.model_copy(deep=True)
         if self._observations.exists_dedupe_key(observation.dedupe_key()):
             return ObservationResult(observation_id=observation.id, decision=ObservationDecision.NO_CHANGE,
@@ -85,10 +98,19 @@ class ObservationIngestionService:
     def _check_current(self, obj, baseline, snapshot, case=None):
         if not snapshot.matches(self._types, self._adapters, obj):
             raise _PlanRefused("VALIDATION_UNAVAILABLE")
+        if not self._resolves(obj):
+            raise _PlanRefused("GOVERNANCE_UNRESOLVED")
         if self._store.get(obj.id) != obj or self._baseline(obj) != baseline:
             raise _PlanRefused("CANONICAL_CHANGED")
         if case is not None and self._observations.get_review_case(case["id"]) != case:
             raise _PlanRefused("CANONICAL_CHANGED")
+        # A change under way, possibly in a backing system, goes first.
+        if self._reservations is not None and not self._reservations.is_free(obj.id):
+            raise _PlanRefused("CANONICAL_CHANGED")
+
+    def _wait_for(self, object_id: str) -> None:
+        if self._reservations is not None:
+            self._reservations.wait_until_free(object_id)
 
     def _verdict(self, snapshot, current, candidate, mode):
         return validate_candidate(type_def=snapshot.definition, current=candidate_image(current),
@@ -171,7 +193,7 @@ class ObservationIngestionService:
                     event = self._event(previous_obj, updated, name, previous, change.observed,
                                         observation, "external_observation", None)
                     self._store.save(updated)
-                    event = self._store.append_accepted(event)
+                    event = self._append(event)
                     result.canonical_event_id = event.event_id
                     result.object_version = updated.version
                     previous_obj = updated
@@ -185,6 +207,13 @@ class ObservationIngestionService:
         if steps or (observation.source.value == "WEBHOOK" and not invalid):
             self._post_sync(observation.object_id, result)
         return result
+
+    def _append(self, event):
+        # An entry carries the object's data, which an earlier release may have
+        # stored with text that is not Unicode. Refusing undoes the whole plan.
+        if not holds_only_text(event.details):
+            raise _PlanRefused("CANDIDATE_INVALID")
+        return self._store.append_accepted(event)
 
     @staticmethod
     def _recordable(observation):
@@ -205,14 +234,19 @@ class ObservationIngestionService:
         return obj.model_copy(deep=True, update={"data": data})
 
     def resolve_review(self, case_id: str, *, resolution: str, resolved_by: str) -> ObservationResult:
+        if not holds_only_text((case_id, resolved_by)):
+            return self._refusal("", "CANDIDATE_INVALID")
         case = self._observations.get_review_case(case_id)
         if case is None or case["state"] != "open":
             return self._refusal(case_id, "REVIEW_CASE_NOT_OPEN")
+        self._wait_for(case["object_id"])
         obj = self._store.get(case["object_id"])
         if obj is None:
             return self._refusal(case_id, "OBJECT_NOT_FOUND")
         if bound_type_definition(self._types, obj) is None:
             return self._refusal(case_id, "TYPE_VERSION_UNSUPPORTED")
+        if not self._resolves(obj):
+            return self._refusal(case_id, "GOVERNANCE_UNRESOLVED")
         if resolution not in ("ACCEPT_EXTERNAL", "KEEP_CANONICAL"):
             return self._refusal(case["observation_id"], "UNKNOWN_RESOLUTION")
         baseline = self._baseline(obj)
@@ -250,7 +284,7 @@ class ObservationIngestionService:
                     event = self._event(obj, candidate, field, previous, observed, observation,
                                         "reconciliation_review", resolved_by)
                     self._store.save(candidate)
-                    event = self._store.append_accepted(event)
+                    event = self._append(event)
                     result.canonical_event_id = event.event_id
                     result.object_version = candidate.version
                 self._observations.resolve_review_case(case_id, resolution=resolution, resolved_by=resolved_by,

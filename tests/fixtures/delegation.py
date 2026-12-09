@@ -125,14 +125,26 @@ def create(runtime, mid='p', parent=None, **data):
     values = dict(capabilities=['signal.read', 'signal.finish'], purposes=['work'],
                   scope={}, parent_mandate_id=parent)
     values.update(data)
+    try:
+        targets = list(values['scope'].get('object_ids', [])) + [
+            c['target_id'] for c in values['scope'].get('relationship_constraints', [])]
+    except (AttributeError, TypeError, KeyError):
+        targets = []  # a deliberately malformed scope declares no links
     created = runtime.execute(CreateObject(mid, 'DelegatedMandate', values, relationships=[
         {'source_id': mid, 'relation': 'delegated_by', 'target_id': principal.id},
         {'source_id': mid, 'relation': 'delegated_to', 'target_id': DELEGATE.id},
+        *({'source_id': mid, 'relation': 'scoped_to', 'target_id': target} for target in dict.fromkeys(targets)),
     ]), actor=principal)
     if created.decision != 'ALLOW':
         return created
     activated = runtime.execute(TransitionState(mid, 'activate'), actor=principal)
     return created if activated.decision == 'ALLOW' else activated
+
+
+def recorded_denials(runtime, object_id, action):
+    """The causes the audit trail holds for denials of ``action``."""
+    return [event.details.get('deny_reason') for event in runtime.history(object_id)
+            if event.action == action and event.decision == 'DENY']
 
 
 def snapshot(runtime):

@@ -35,7 +35,7 @@ def is_legacy_accepted_row(row: GovernanceEvent) -> bool:
 
 
 def has_legacy_history(store: SQLiteStore, object_id: str) -> bool:
-    return any(is_legacy_accepted_row(r) for r in store.list_for_object(object_id))
+    return any(is_legacy_accepted_row(r) for r in store.list_ledger_for_object(object_id))
 
 
 def lineage_violations(store: SQLiteStore, object_id: str) -> list[str]:

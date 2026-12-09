@@ -271,7 +271,8 @@ def commands(path, name, evidence):
     sync = RelationshipSyncService(store)
     try:
         if name == 'local-promotion':
-            sync.add_local_relationship(edge(metadata={'kept': 'local'}))
+            # A local, non-canonical row placed directly in the store.
+            store.add(edge(metadata={'kept': 'local', 'source': 'local'}))
         else:
             sync.sync_provider_relationships(OID, [edge(metadata={'source': 'canonical'})], provider_name='A')
         assert rt.canonical_relationships(OID) == []

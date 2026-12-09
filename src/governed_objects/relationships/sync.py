@@ -7,6 +7,8 @@ from __future__ import annotations
 from contextlib import nullcontext
 
 from governed_objects.domain.models import Relationship
+from governed_objects.domain.validation import holds_only_text
+from governed_objects.providers.errors import ProviderProjectionUnsupported
 from governed_objects.persistence.sqlite import SQLiteStore
 
 PROVIDER_SOURCE = "provider"
@@ -30,6 +32,9 @@ class RelationshipSyncService:
         if not provider_name:
             return
         prepared = [rel.model_copy(deep=True) for rel in relationships if rel.source_id == governed_id]
+        if not holds_only_text([rel.model_dump() for rel in prepared]):
+            # The whole snapshot is refused: applying part would misstate it.
+            raise ProviderProjectionUnsupported("INVALID_TEXT")
         # Ownership must be inspected only after acquiring the shared connection
         # guard. A foreign owner finishes first; a legitimate same-owner caller
         # participates without ending or committing that caller's transaction.
@@ -55,9 +60,3 @@ class RelationshipSyncService:
                         }
                     )
                     self._store.add(tagged)
-
-    def add_local_relationship(self, rel: Relationship) -> None:
-        tagged = rel.model_copy(
-            update={"metadata": {**rel.metadata, "source": LOCAL_SOURCE}}
-        )
-        self._store.add(tagged)

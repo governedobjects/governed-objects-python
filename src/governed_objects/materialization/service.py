@@ -7,6 +7,7 @@ from __future__ import annotations
 from governed_objects.adapters.context import AdapterContext, HydratedObject
 from governed_objects.adapters.registry import AdapterRegistry
 from governed_objects.domain.models import Actor, GovernedObject
+from governed_objects.domain.validation import is_json_value
 from governed_objects.persistence.sqlite import SQLiteStore
 from governed_objects.relationships.sync import RelationshipSyncService
 from governed_objects.types.registry import TypeRegistry
@@ -44,8 +45,7 @@ class MaterializationService:
             return stored
 
         # Hydration observes provider view — never silently mutates canonical data/state.
-        meta = dict(stored.metadata)
-        meta["_provider_observed"] = {
+        observed = {
             "data": hydrated.object.data,
             "state": hydrated.object.state,
             "source": hydrated.source,
@@ -53,12 +53,22 @@ class MaterializationService:
             "provider_metadata": hydrated.provider_metadata,
         }
         if hydrated.provider_observation is not None:
-            meta["_provider_observed"]["observation"] = hydrated.provider_observation
+            observed["observation"] = hydrated.provider_observation
 
-        result = stored.model_copy(update={"metadata": meta})
+        # An observation with no JSON form is not kept at all.
+        if not is_json_value(observed):
+            return stored
+
         if persist:
-            self._store.save(result)
-        return result
+            # Only the observation is written, onto the object as it is now: a
+            # change accepted while the provider answered is neither undone nor
+            # left out of what is returned.
+            current = self._store.update_metadata(
+                stored.id, lambda meta: meta.__setitem__("_provider_observed", observed)
+            )
+            if current is not None:
+                return current
+        return stored.model_copy(update={"metadata": {**stored.metadata, "_provider_observed": observed}})
 
     def observe_provider(
         self,
@@ -96,12 +106,6 @@ class MaterializationService:
         actor: Actor,
         fields: list[str],
     ) -> GovernedObject:
-        adapter = self._adapters.resolve(obj)
-        try:
-            type_def = self._types.get(obj.type)
-        except KeyError:
-            return obj
-        filtered, _ = adapter.filter_read_data(obj, type_def, actor, fields)
-        if filtered == obj.data:
-            return obj
-        return obj.model_copy(update={"data": filtered})
+        from governed_objects.policy.disclosure import ReadShaper
+
+        return ReadShaper(self._types, self._adapters).object(obj, actor, fields=fields)

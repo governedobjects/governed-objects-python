@@ -183,7 +183,13 @@ def mutation_case(path,kind,mode,actor_mode):
         result=rt.execute(commands[kind],actor=actor,command_context=CommandContext(expected_version=3,idempotency_key='retry'))
         assert result.decision=='DENY' and result.reason=='access denied' and result.deny_reason=='READ_NOT_AUTHORIZED'
         assert result.data=={} and result.events==[] and result.object_version is None and result.validation_checks==[]
-        assert snapshot(rt)==before and reducer.calls==[] and adapter.effects==[]
+        # Nothing changes but one audit record, which keeps the real cause.
+        after=snapshot(rt)
+        records=[json.loads(r['event_json']) for r in after['audit_events'] if not r['overflow']]
+        assert [r['details']['deny_reason'] for r in records]==['TYPE_VERSION_UNSUPPORTED']
+        for tables in (before,after):
+            tables.pop('audit_events');tables.pop('sqlite_sequence',None)
+        assert after==before and reducer.calls==[] and adapter.effects==[]
     finally:
         rt._store.close()
 

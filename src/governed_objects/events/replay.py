@@ -172,7 +172,7 @@ class EventReplayer:
         if not allow_legacy:
             raise LegacyHistoryRefused(object_id)
         return [
-            e for e in self._store.list_for_object(object_id)
+            e for e in self._store.list_ledger_for_object(object_id)
             if e.decision == Decision.ALLOW and not is_read_audit(e)
         ]
 
@@ -195,6 +195,9 @@ class EventReplayer:
                     raise ReplayRefused()
             return
         for rel_data in added:
+            # An object's history records only its own outgoing relationships.
+            if rel_data.get("source_id", object_id) != object_id:
+                raise ReplayRefused()
             rel = canonical_relationship(
                 rel_data.get("source_id", object_id),
                 rel_data["relation"],

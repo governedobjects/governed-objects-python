@@ -218,10 +218,14 @@ class PortableTypeAdapter(TypeAdapter):
         spec = portable.get("actions", {}).get(command.action)
         if spec is None or spec["kind"] != ACTION_STATE:
             return None
-        changes = dict(command.payload.get("set") or {})
-        problems = data_problems(portable, changes, partial=True)
-        if not changes:
-            problems.append("state action requires at least one field")
+        requested = command.payload.get("set")
+        if requested is not None and not isinstance(requested, Mapping):
+            problems = ["set must be an object"]
+        else:
+            changes = dict(requested or {})
+            problems = data_problems(portable, changes, partial=True)
+            if not changes:
+                problems.append("state action requires at least one field")
         if problems:
             return AdapterExecuteResult(
                 success=False,

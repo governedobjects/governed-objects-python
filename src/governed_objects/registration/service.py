@@ -7,6 +7,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
+from governed_objects.domain.validation import holds_only_text
 from governed_objects.adapters.context import AdapterContext
 from governed_objects.adapters.registry import AdapterRegistry
 from governed_objects.domain.models import ActorType, Decision, GovernedObject, GovernanceEvent
@@ -51,7 +52,8 @@ class RegistrationService:
 
     def register_with_binding(self, governed_id: str, object_type: str, binding: ProviderBinding,
                               *, state: str | None = None, context: AdapterContext) -> GovernedObject:
-        if not isinstance(governed_id, str) or not governed_id:
+        if not isinstance(governed_id, str) or not governed_id or not holds_only_text(
+                (governed_id, binding.to_metadata())):
             raise RegistrationRefused()
         definition = self._types.get(object_type)
         if not definition.type_version or "type_version" not in definition.model_fields_set:
@@ -87,6 +89,9 @@ class RegistrationService:
                 provider_version = hydrated.provider_metadata.get("_provider_version")
                 if isinstance(provider_version, str):
                     obj.metadata["_observation_state"] = {"last_accepted_provider_version": provider_version}
+            if not holds_only_text((obj.state, obj.data, obj.metadata,
+                                    [rel.model_dump() for rel in relationships])):
+                raise RegistrationRefused()
             verdict = validate_candidate(type_def=snapshot.definition, current=None, candidate=candidate_image(obj),
                                          mode=CandidateMode.REGISTRATION_INITIAL, adapter=snapshot.adapter)
             if verdict != CandidateVerdict.VALID or not snapshot.matches(self._types, self._adapters, obj):

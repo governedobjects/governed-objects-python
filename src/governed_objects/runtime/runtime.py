@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
@@ -42,12 +42,20 @@ from governed_objects.delegation.validator import DelegationSpec, DelegationVali
 from governed_objects.domain.clock import Clock, SystemClock
 from governed_objects.domain.command_context import CommandContext
 from governed_objects.domain.traversal import TraversalResult
+from governed_objects.domain.validation import command_problem, context_problem, holds_only_text, is_json_value, is_text
 from governed_objects.events.replay import EventReplayer, ReplayRefused, bound_type_definition
 from governed_objects.idempotency.store import IdempotencyStore, request_fingerprint
 from governed_objects.interchange.governance import TypeScopedGovernance
+from governed_objects.interchange.types import data_problems, portable_type_of
+from governed_objects.limits import Limits
 from governed_objects.materialization.service import MaterializationService
+from governed_objects.persistence.reservations import (
+    EFFECT, EFFECT_NOT_COMMITTED, EFFECT_UNKNOWN, LOCAL, ChangeReservations, Reservation,
+)
 from governed_objects.persistence.sqlite import INT64_MAX, SQLiteStore
 from governed_objects.policy.context import AuthorizationContext, AuthorizationContextError
+from governed_objects.policy.disclosure import ReadShaper
+from governed_objects.policy.gate import GovernedPolicy
 from governed_objects.policy.evaluator import CapabilityPolicyEvaluator, PolicyEvaluator
 from governed_objects.policy.outcomes import (
     REFUSAL_DENY_REASONS,
@@ -77,7 +85,22 @@ from governed_objects.reconciliation.service import ReconciliationService
 from governed_objects.types.extensions import TypeExtensionRegistry
 from governed_objects.types.lifecycle import LifecycleValidator
 from governed_objects.types.registry import TypeRegistry
+from governed_objects.types.schema import ObjectTypeDefinition
 from governed_objects.types.validation import SchemaValidator
+
+
+def _substituted(stored: GovernedObject, proposed: Any) -> str | None:
+    """Why ``proposed`` is not ``stored``'s next revision, or None. It is
+    compared with the stored object, since an adapter may change the object it
+    was given in place. Any proposed Object Version is discarded: the runtime
+    alone issues it."""
+    if not isinstance(proposed, GovernedObject):
+        return "adapter result is not a governed object"
+    if (proposed.id, proposed.type, proposed.type_version) != (stored.id, stored.type, stored.type_version):
+        return "adapter result is a different object"
+    if proposed.governance_reference != stored.governance_reference:
+        return "adapter result changes the governance reference"
+    return None
 
 
 def _mandate_structure(relationships):
@@ -86,12 +109,28 @@ def _mandate_structure(relationships):
                   if r.relation in (DELEGATED_BY, DELEGATED_TO, DERIVED_FROM))
 
 
+def _merged_metadata(base: dict, proposed: dict, current: dict) -> dict:
+    """``current`` with the metadata the change itself made, so that what was
+    written meanwhile, such as a detachment, is not written over."""
+    missing = object()
+    merged = dict(current)
+    for key in base.keys() | proposed.keys():
+        value = proposed.get(key, missing)
+        if value == base.get(key, missing):
+            continue
+        if value is missing:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return merged
+
+
 def _is_name(value: Any) -> bool:
-    return isinstance(value, str) and bool(value)
+    return is_text(value) and bool(value)
 
 
 def _well_formed_relationship(relation: Any, target_id: Any, target_type: Any = None) -> bool:
-    return _is_name(relation) and _is_name(target_id) and (target_type is None or isinstance(target_type, str))
+    return _is_name(relation) and _is_name(target_id) and (target_type is None or is_text(target_type))
 
 
 def _relationship_entries(raw: Any) -> list[Mapping] | None:
@@ -129,6 +168,7 @@ class GovernedObjectRuntime:
         clock: Clock | None = None,
         governance: TypeScopedGovernance | None = None,
         delegation: DelegationConfiguration | None = None,
+        limits: Limits | None = None,
     ) -> GovernedObjectRuntime:
         """Construct the common runtime with explicit, possibly empty dependencies.
 
@@ -139,7 +179,7 @@ class GovernedObjectRuntime:
             store=store, type_registry=type_registry, adapters=adapters,
             extension_registry=extension_registry, providers=providers,
             application_registry=application_registry, policy=policy, actors=actors,
-            clock=clock, governance=governance, delegation=delegation,
+            clock=clock, governance=governance, delegation=delegation, limits=limits,
         )
 
     def __init__(
@@ -156,6 +196,7 @@ class GovernedObjectRuntime:
         clock: Clock | None = None,
         governance: TypeScopedGovernance | None = None,
         delegation: DelegationConfiguration | None = None,
+        limits: Limits | None = None,
     ) -> None:
         for name, value in (
             ("store", store), ("type_registry", type_registry), ("adapters", adapters),
@@ -165,6 +206,7 @@ class GovernedObjectRuntime:
             if value is None:
                 raise ValueError(f"runtime requires non-None {name}")
         self._store = store
+        self._limits = limits or Limits()
         self._governance = governance
         self._clock = clock or SystemClock()
         self._types = type_registry
@@ -172,6 +214,8 @@ class GovernedObjectRuntime:
         self._policy = policy or CapabilityPolicyEvaluator(
             clock=self._clock, store=store
         )
+        # Every authorization decision about a stored object goes through this.
+        self._gate = GovernedPolicy(self._policy, governance, store.was_restored)
         self._applications = application_registry
         self._actors = actors
         self._delegation = delegation
@@ -200,15 +244,22 @@ class GovernedObjectRuntime:
                 application_source=self._applications.get,
                 mandate_source=self._mandate_resolver.resolve_authority,
             )
+        self._shaper = ReadShaper(self._types, self._adapters)
         self._context = AdapterContext(store, self._providers, self._types)
         self._rel_sync = RelationshipSyncService(store)
         self._materializer = MaterializationService(
             store, self._adapters, self._types, self._rel_sync
         )
+        self._reservations = ChangeReservations(
+            store, lease_seconds=self._limits.lease_seconds,
+            wait_seconds=self._limits.contention_wait_seconds,
+        )
         self._observation_store = ObservationStore(store)
         self._repair_store = RepairStore(store)
         self._outbound = OutboundReconciliationService(
-            store, self._adapters, self._providers, self._types, self._repair_store
+            store, self._adapters, self._providers, self._types, self._repair_store,
+            observations=self._observation_store, resolves=self._gate.resolves,
+            reservations=self._reservations,
         )
         self._observations = ObservationIngestionService(
             store,
@@ -218,6 +269,8 @@ class GovernedObjectRuntime:
             self._adapters,
             self._context,
             outbound=self._outbound,
+            resolves=self._gate.resolves,
+            reservations=self._reservations,
         )
         self._registration = RegistrationService(
             store, self._adapters, self._materializer, self._types, self._observations, self._rel_sync
@@ -226,13 +279,28 @@ class GovernedObjectRuntime:
         self._reconciliation = ReconciliationService(store, self._adapters, self._observations)
         self._idempotency = IdempotencyStore(store)
         self._query = QueryService(
-            store, self._types, self._policy, self._materializer, self._context,
-            resolve_auth=self.resolve_authorization_context,
+            store, self._types, self._gate, self._materializer, self._context,
+            resolve_auth=self.resolve_authorization_context, shaper=self._shaper,
         )
         self._traversal = GraphTraversalService(
-            store, self._types, self._policy, self._adapters_list, self._materializer, self._context,
-            resolve_auth=self.resolve_authorization_context,
+            store, self._types, self._gate, self._adapters_list, self._materializer, self._context,
+            resolve_auth=self.resolve_authorization_context, shaper=self._shaper,
+            limits=self._limits,
         )
+
+    @property
+    def limits(self) -> Limits:
+        return self._limits
+
+    def uncommitted_changes(self, object_id: str | None = None) -> list[dict]:
+        """Trusted host view of changes that may have had an external effect and
+        were not committed. Operational evidence, never Canonical History."""
+        return self._reservations.uncommitted(object_id)
+
+    def audit_records_dropped(self, object_id: str | None = None) -> int:
+        """Trusted host view of how many records of refused and conflicting
+        requests the audit bound has dropped."""
+        return self._store.audit_dropped(object_id)
 
     @property
     def providers(self) -> ProviderRegistry:
@@ -262,6 +330,11 @@ class GovernedObjectRuntime:
         return CommandContext(**kwargs)
 
     @property
+    def read_shaper(self) -> ReadShaper:
+        """The shaping applied to object content returned to a requester."""
+        return self._shaper
+
+    @property
     def clock(self) -> Clock:
         return self._clock
 
@@ -272,8 +345,31 @@ class GovernedObjectRuntime:
         actor: Actor,
         command_context: CommandContext | None = None,
     ) -> CommandResult:
+        refusal = self._malformed(command, actor, command_context)
+        if refusal is not None:
+            object_id = getattr(command, "object_id", None)
+            if (_is_name(object_id) and holds_only_text(actor.id)
+                    and self._store.get(object_id) is not None):
+                self._record_denial(object_id, actor, refusal.action, refusal.deny_reason, None)
+            return refusal
         result = self._dispatch(command, actor, command_context)
         return self._shape_for_requester(result, command, actor, command_context)
+
+    def _malformed(self, command: Any, actor: Actor, command_context: Any) -> CommandResult | None:
+        """The one input check, ahead of dispatch. It consults no state, so it
+        refuses every requester alike, and nothing is recorded."""
+        problem = command_problem(command) or context_problem(command_context)
+        if problem is None and not holds_only_text(actor.id):
+            problem = "actor identity must be a string"
+        if problem is None:
+            return None
+        object_id = getattr(command, "object_id", None)
+        action = getattr(command, "action", None)
+        return self._finalize(CommandResult(
+            decision=Decision.DENY, reason=problem, deny_reason=DenyReason.SCHEMA_INVALID.value,
+            action=action if is_text(action) else "",
+            object_id=object_id if is_text(object_id) else None,
+        ))
 
     # Protected-content boundary (Draft 2.2 AUTH-DISCLOSE-001). Every caller-
     # visible CommandResult passes through here. Stored audit rows are not
@@ -297,8 +393,21 @@ class GovernedObjectRuntime:
                 return result
             return self._shape_accepted(result, actor, command_context)
         stored = self._store.get(command.object_id) if _is_name(command.object_id) else None
-        if stored is None or self._requester_can_read(actor, stored, command_context):
+        if stored is None:
             return result
+        if self._requester_can_read(actor, stored, command_context):
+            # An authorization refusal carries no object content, so unless the
+            # type protects fields there is nothing to ask an adapter about.
+            if (result.outcome_category == OutcomeCategory.AUTHORIZATION_DENIED and not result.data
+                    and not result.validation_checks and not self._types.get(stored.type).field_access):
+                return result
+            shaped = self._shape_content(result, stored, actor, command_context)
+            if shaped is not None:
+                shaped, restricted = shaped
+                # A read is refused only in the runtime's own words.
+                if restricted and not isinstance(command, ReadObject):
+                    return self._without_free_text(shaped)
+                return shaped
         result.object_version = None
         result.actual_version = None
         result.previous_state = None
@@ -308,11 +417,32 @@ class GovernedObjectRuntime:
         result.validation_checks = [
             ValidationCheck(name=c.name, passed=c.passed, message="") for c in result.validation_checks
         ] if self._types.supports_type_version(stored.type, stored.type_version) else []
-        if result.outcome_category != OutcomeCategory.AUTHORIZATION_DENIED:
-            result.reason = self._GENERIC_REJECTION_REASON.get(
-                result.outcome_category, "command rejected"
-            )
-        return result
+        return self._without_free_text(result)
+
+    def _without_free_text(self, result: CommandResult) -> CommandResult:
+        if result.outcome_category == OutcomeCategory.AUTHORIZATION_DENIED:
+            return result
+        return result.model_copy(update={"reason": self._GENERIC_REJECTION_REASON.get(
+            result.outcome_category, "command rejected"
+        )})
+
+    def _shape_content(
+        self,
+        result: CommandResult,
+        stored: GovernedObject,
+        actor: Actor,
+        command_context: CommandContext | None,
+    ) -> tuple[CommandResult, bool] | None:
+        """``result`` shaped for a requester that may read ``stored``, or None
+        when it cannot be shaped or nothing readable would remain."""
+        auth, auth_deny = self._resolve_auth(command_context)
+        if auth_deny is not None:
+            return None
+        try:
+            return self._shaper.result(result, stored, actor, auth)
+        except Exception:
+            # A failing filter withholds; it never fails an accepted change.
+            return None
 
     def _shape_accepted(
         self,
@@ -325,13 +455,9 @@ class GovernedObjectRuntime:
         receives a minimal receipt."""
         stored = self._store.get(result.object_id) if result.object_id is not None else None
         if stored is not None and self._read_denial(stored, actor, command_context) is None:
-            try:
-                shaped = self._project_accepted(result, stored, actor)
-            except Exception:
-                # The change is already accepted; withhold rather than fail it.
-                shaped = None
+            shaped = self._shape_content(result, stored, actor, command_context)
             if shaped is not None:
-                return shaped
+                return shaped[0]
         return CommandResult(
             decision=result.decision,
             outcome_category=result.outcome_category,
@@ -340,51 +466,6 @@ class GovernedObjectRuntime:
             object_id=result.object_id,
             object_version=result.object_version,
         )
-
-    def _project_accepted(
-        self, result: CommandResult, stored: GovernedObject, actor: Actor
-    ) -> CommandResult | None:
-        """Apply the read projection to every data image in an accepted result,
-        or None when that projection leaves the requester nothing readable."""
-        denied: list[str] = []
-
-        def view(data: dict[str, Any], state: str | None) -> tuple[dict[str, Any], list[str]]:
-            image = stored.model_copy(
-                deep=True, update={"data": deepcopy(data), "state": state or stored.state}
-            )
-            return self._project_read(image, actor, [])
-
-        data, hidden = view(result.data or stored.data, result.new_state)
-        if hidden and not data:
-            return None
-        denied.extend(hidden)
-        events = []
-        for event in result.events:
-            details = deepcopy(event.details)
-            for holder in (details, details.get("accepted_post_image")):
-                if isinstance(holder, dict) and "data" in holder:
-                    holder["data"], hidden = view(holder["data"], event.new_state)
-                    denied.extend(hidden)
-            events.append(event.model_copy(update={"details": details}))
-        checks = result.validation_checks
-        if denied:
-            # Diagnostic text may quote a withheld value.
-            checks = [ValidationCheck(name=c.name, passed=c.passed, message="") for c in checks]
-            for event in events:
-                if "validation_checks" in event.details:
-                    event.details["validation_checks"] = [c.model_dump() for c in checks]
-        return result.model_copy(update={
-            "data": data if result.data else {},
-            "events": events,
-            "validation_checks": checks,
-        })
-
-    def _project_read(
-        self, obj: GovernedObject, actor: Actor, fields: list[str]
-    ) -> tuple[dict[str, Any], list[str]]:
-        """The one field projection applied to object data returned to a requester."""
-        adapter = self._adapters.resolve(obj)
-        return adapter.filter_read_data(obj, self._types.get(obj.type), actor, fields)
 
     def _requester_can_read(
         self,
@@ -402,7 +483,7 @@ class GovernedObjectRuntime:
         auth_ctx, auth_deny = self._resolve_auth(command_context)
         if auth_deny is not None:
             return False
-        decision = self._policy.evaluate(
+        decision = self._gate.evaluate(
             actor,
             "read",
             obj,
@@ -425,14 +506,75 @@ class GovernedObjectRuntime:
         if isinstance(command, ReadObject):
             return self._execute_read(command, actor, command_context)
         if isinstance(command, AddRelationship):
-            return self._execute_add_relationship(command, actor, command_context)
+            return self._reserved(
+                self._execute_add_relationship, command, actor, command_context, LOCAL)
         if isinstance(command, RemoveRelationship):
-            return self._execute_remove_relationship(command, actor, command_context)
+            return self._reserved(
+                self._execute_remove_relationship, command, actor, command_context, LOCAL)
         if isinstance(command, TransitionState) or command.object_id:
-            return self._execute_transition(command, actor, command_context)
+            return self._reserved(
+                self._execute_transition, command, actor, command_context, EFFECT)
         return self._finalize(
             CommandResult(decision=Decision.DENY, reason="unknown command", action=command.action)
         )
+
+    def _reserved(self, execute, command, actor, command_context, kind) -> CommandResult:
+        """Run a change to an existing object under its reservation. Authority
+        is decided first, so a requester without it never learns that the object
+        is busy; ``execute`` then decides everything again on the object as it
+        is once reserved."""
+        stored = self._store.get(command.object_id or "")
+        relationship = isinstance(command, (AddRelationship, RemoveRelationship))
+        if stored is None or (relationship and not _well_formed_relationship(
+                command.payload.get("relation", ""), command.payload.get("target_id", ""),
+                command.payload.get("target_type"))):
+            # Nothing can change; ``execute`` says why.
+            if stored is None:
+                self._record_denial(
+                    command.object_id, actor, command.action, DenyReason.NOT_FOUND.value, command_context)
+            return execute(command, actor, command_context, None)
+        _, _, denial = self._authorize_mutation(stored, actor, command.action, command_context)
+        if denial is not None:
+            return denial
+        with self._reservations.reserve(stored.id, actor.id, command.action, kind) as lease:
+            if lease is None:
+                return self._busy(stored, actor, command.action, command_context)
+            return execute(command, actor, command_context, lease)
+
+    def _busy(self, stored, actor, action, command_context) -> CommandResult:
+        """Retryable CONFLICT: another writer holds the object, or this writer's
+        own reservation ran out. A requester that cannot read the object gets
+        exactly what it would get for a stale expected version."""
+        current = self._store.get(stored.id) or stored
+        expected = command_context.expected_version if command_context else None
+        result = self._conflict(
+            current, actor, action, expected_version=expected, actual_version=current.version,
+            command_context=command_context,
+        )
+        if not self._requester_can_read(actor, current, command_context):
+            return result
+        return result.model_copy(update={
+            "reason": "another change to this object is in progress; retry", "conflict_reason": None,
+        })
+
+    def _commit_refusal(
+        self, stored, actor, action, command_context, lease,
+    ) -> tuple[GovernedObject | None, CommandResult | None]:
+        """Inside the commit transaction: the object as it is now, or why the
+        change must not be committed. Authority is decided again."""
+        current = self._store.get(stored.id)
+        if current is None:
+            return None, self._finalize(CommandResult(
+                decision=Decision.DENY, reason="not found", action=action,
+                deny_reason=DenyReason.NOT_FOUND.value,
+            ))
+        _, _, denial = self._authorize_mutation(current, actor, action, command_context)
+        if denial is not None:
+            return None, denial
+        if lease is None or not self._reservations.holds(lease):
+            return None, self._busy(current, actor, action, command_context)
+        conflict = self._check_version_conflict(current, action, actor, command_context)
+        return (None, conflict) if conflict is not None else (current, None)
 
     def get_object(self, object_id: str, *, raw: bool = False) -> GovernedObject | None:
         """Admin/stored view. Use materialize() for current canonical state."""
@@ -449,20 +591,34 @@ class GovernedObjectRuntime:
         *,
         field_filter: bool = False,
         fields: list[str] | None = None,
+        auth: AuthorizationContext | None = None,
     ) -> GovernedObject | None:
-        """Unified canonical materialization — hydrate + optional field filter."""
+        """Hydrated canonical view.
+
+        With an ``actor`` this is a governed read: None unless the actor may
+        read the object under ``auth``, and the content is shaped as every
+        other read shapes it. ``field_filter`` is accepted for compatibility;
+        field shaping no longer depends on it. Without an ``actor`` this is the
+        trusted host view.
+        """
+        if actor is not None:
+            auth = self.resolve_authorization_context(auth)
+            stored = self._store.get(object_id) if _is_name(object_id) else None
+            if stored is None or not self._query.can_read(actor, stored, auth=auth):
+                return None
+        elif auth is not None:
+            raise AuthorizationContextError()
         try:
-            return self._materializer.materialize(
-                object_id,
-                self._context,
-                actor,
-                hydrate=True,
-                field_filter=field_filter,
-                fields=fields,
-                persist=True,
+            obj = self._materializer.materialize(
+                object_id, self._context, hydrate=True, persist=True,
             )
-        except ProviderError as exc:
+        except ProviderError:
             return None
+        if obj is None or actor is None:
+            return obj
+        if not self._query.can_read(actor, obj, auth=auth):
+            return None
+        return self._shaper.object(obj, actor, auth, fields or [])
 
     def replay(self, object_id: str, *, allow_legacy: bool = False) -> GovernedObject | None:
         """Stage supported reconstruction before installing state and edges.
@@ -473,6 +629,12 @@ class GovernedObjectRuntime:
         an addition or removes an absent relationship are refused. Legacy opt-in
         changes ordering, not these requirements.
         """
+        # One transaction: nothing is accepted between reading history and
+        # installing it, and a failure installs nothing.
+        with self._store.transaction():
+            return self._replay(object_id, allow_legacy)
+
+    def _replay(self, object_id: str, allow_legacy: bool) -> GovernedObject | None:
         stored = self._store.get(object_id)
         if stored is None:
             return None
@@ -591,6 +753,29 @@ class GovernedObjectRuntime:
     def history(self, object_id: str) -> list[GovernanceEvent]:
         return self._store.list_for_object(object_id)
 
+    def read_history(
+        self,
+        actor: Actor,
+        object_id: str,
+        *,
+        command_context: CommandContext | None = None,
+    ) -> list[GovernanceEvent]:
+        """Canonical History as a governed read: empty unless a read by
+        ``actor`` is accepted, with every recorded image shaped as that read
+        would be. Records of reads, refusals and conflicts are not part of it
+        (EVT-SEPARATE-001). ``history()``, which has them, and
+        ``accepted_history()`` are the trusted host views."""
+        read = self.execute(ReadObject(object_id), actor=actor, command_context=command_context)
+        stored = self._store.get(object_id) if read.decision == Decision.ALLOW else None
+        auth, auth_deny = self._resolve_auth(command_context)
+        if stored is None or auth_deny is not None:
+            return []
+        try:
+            return [self._shaper.event(event, stored, actor, auth)[0]
+                    for event in self._store.list_accepted_for_object(object_id)]
+        except Exception:
+            return []
+
     def accepted_history(self, object_id: str) -> list[GovernanceEvent]:
         """Accepted canonical changes in recorded per-object position order.
 
@@ -611,31 +796,57 @@ class GovernedObjectRuntime:
         closed: bool,
         include_timestamps: bool = False,
         source_implementation: str | None = None,
+        command_context: CommandContext | None = None,
     ) -> dict[str, Any]:
         """EXPERIMENTAL: export ``go-core-interchange-experiment/2``. Raises
-        ``ExportRefused`` instead of emitting a repaired bundle."""
-        from governed_objects.interchange.export import InterchangeExporter
-
-        return InterchangeExporter(self, self._store, self._types, self._policy).export(
-            identities,
-            actor=actor,
-            closed=closed,
-            include_timestamps=include_timestamps,
-            source_implementation=source_implementation,
+        ``ExportRefused`` instead of emitting a repaired or redacted bundle.
+        Export is a read: the application, mandate and purpose of
+        ``command_context`` bound it."""
+        from governed_objects.interchange.export import (
+            AUTHORIZATION_DENIED, EXPORT_READ_DENIED, ExportRefused, InterchangeExporter,
         )
 
-    def import_interchange_bundle(self, bundle, *, actor: Actor, provenance=None):
+        auth, auth_deny = self._resolve_auth(command_context)
+        if auth_deny is not None:
+            raise ExportRefused(AUTHORIZATION_DENIED, EXPORT_READ_DENIED)
+        with self._store.read_snapshot():
+            return InterchangeExporter(self, self._store, self._types, self._gate).export(
+                identities,
+                actor=actor,
+                closed=closed,
+                include_timestamps=include_timestamps,
+                source_implementation=source_implementation,
+                auth=auth,
+            )
+
+    def import_interchange_bundle(
+        self, bundle, *, actor: Actor, provenance=None, command_context: CommandContext | None = None,
+    ):
         """EXPERIMENTAL privileged new-target import.
 
         ``bundle`` is a semantic ``ImportBundle``. Restores accepted history as
         history in one transaction, or raises ``ImportRefused`` with the store
-        unchanged. Requires the local import grant; historical actors are
-        evidence only and are never authorized."""
-        from governed_objects.interchange.importer import InterchangeImporter
+        unchanged. Requires the local import grant; the importing actor's
+        constraints and the application, mandate and purpose of
+        ``command_context`` bound it. Historical actors are evidence only and
+        are never authorized."""
+        from governed_objects.interchange.importer import AUTHORIZATION_DENIED, ImportRefused, InterchangeImporter
 
-        return InterchangeImporter(self._store, self._types, self._governance, self._clock).import_bundle(
-            bundle, actor=actor, provenance=provenance
-        )
+        auth, auth_deny = self._resolve_auth(command_context)
+        if auth_deny is not None:
+            raise ImportRefused(AUTHORIZATION_DENIED, "authorization context unavailable")
+        def current_authority():
+            """The importer's context, resolved again for the commit."""
+            fresh, deny = self._resolve_auth(command_context)
+            if deny is not None:
+                raise ImportRefused(AUTHORIZATION_DENIED, "authorization context unavailable")
+            return fresh
+
+        return InterchangeImporter(
+            self._store, self._types, self._governance, self._clock, self._policy,
+            limits=self._limits,
+        ).import_bundle(
+            bundle, actor=actor, provenance=provenance, auth=auth, current_authority=current_authority)
 
     def prc_declaration(self) -> dict[str, Any]:
         """EXPERIMENTAL: this runtime's Draft 2.2 Portable Restoration Continuity
@@ -688,11 +899,59 @@ class GovernedObjectRuntime:
         )
         return result.model_copy(update={"outcome_category": category.value})
 
+    def _authorize_mutation(
+        self,
+        stored: GovernedObject,
+        actor: Actor,
+        action: str,
+        command_context: CommandContext | None,
+    ) -> tuple[ObjectTypeDefinition | None, AuthorizationContext | None, CommandResult | None]:
+        """Authority for a mutation of an existing object: the bound type and
+        context, or the denial to return. Every denial of authority for
+        add relationship, remove relationship and transition is made here.
+
+        A requester that may not read the object gets one answer, whatever the
+        policy refused it for: the same one an unsupported type version gives,
+        since without the bound type no authority can be established
+        (AUTH-DISCLOSE-001 clause 2). The audit record keeps the actual
+        cause."""
+        unreadable = self._read_not_authorized(stored.id).model_copy(update={"action": action})
+        # A context failure concerns the requester's own request and reads the
+        # same for either binding; it is resolved as a read resolves it.
+        auth, auth_deny = self._resolve_auth(command_context)
+        if auth_deny is not None:
+            invalid = auth_deny.deny_reason == DenyReason.MANDATE_INVALID.value
+            self._record_denial(stored.id, actor, action, auth_deny.deny_reason, command_context)
+            return None, None, unreadable if invalid else auth_deny
+        type_def = bound_type_definition(self._types, stored)
+        if type_def is None:
+            self._record_denial(
+                stored.id, actor, action, DenyReason.TYPE_VERSION_UNSUPPORTED.value, command_context)
+            return None, None, unreadable
+        bounds = {
+            "application": auth.application if auth else None,
+            "mandate": auth.mandate if auth else None,
+            "resolved_mandate": auth.resolved_mandate if auth else None,
+            "purpose": auth.purpose if auth else None,
+        }
+        decision = self._gate.evaluate(actor, action, stored, type_def, **bounds)
+        if decision.decision != Decision.DENY:
+            return type_def, auth, None
+        denied = self._deny(
+            stored.id, stored.type, actor, action, decision.reason, stored.state, stored.state,
+            deny_reason=decision.deny_reason, command_context=command_context,
+        )
+        # Asked of the policy itself: an object whose governance reference does
+        # not resolve is unusable even to a requester holding read authority.
+        may_read = self._policy.evaluate(actor, "read", stored, type_def, **bounds).decision == Decision.ALLOW
+        return None, None, denied if may_read else unreadable
+
     def _execute_add_relationship(
         self,
         command: AddRelationship,
         actor: Actor,
         command_context: CommandContext | None = None,
+        lease: Reservation | None = None,
     ) -> CommandResult:
         stored = self._store.get(command.object_id or "")
         if stored is None:
@@ -703,19 +962,6 @@ class GovernedObjectRuntime:
                     action="add_relationship",
                     deny_reason=DenyReason.NOT_FOUND.value,
                 )
-            )
-
-        if not self._types.supports_type_version(stored.type, stored.type_version):
-            return self._deny(
-                stored.id,
-                stored.type,
-                actor,
-                "add_relationship",
-                "unsupported type version",
-                stored.state,
-                stored.state,
-                deny_reason=DenyReason.TYPE_VERSION_UNSUPPORTED,
-                command_context=command_context,
             )
 
         relation = command.payload.get("relation", "")
@@ -734,33 +980,11 @@ class GovernedObjectRuntime:
                 command_context=command_context,
             )
 
-        type_def = self._types.get(stored.type)
-        auth, auth_deny = self._resolve_auth(command_context)
-        if auth_deny is not None:
-            return auth_deny
-
-        policy_decision = self._policy.evaluate(
-            actor,
-            "add_relationship",
-            stored,
-            type_def,
-            application=auth.application if auth else None,
-            mandate=auth.mandate if auth else None,
-            resolved_mandate=auth.resolved_mandate if auth else None,
-            purpose=auth.purpose if auth else None,
+        type_def, auth, denial = self._authorize_mutation(
+            stored, actor, "add_relationship", command_context
         )
-        if policy_decision.decision == Decision.DENY:
-            return self._deny(
-                stored.id,
-                stored.type,
-                actor,
-                "add_relationship",
-                policy_decision.reason,
-                stored.state,
-                stored.state,
-                deny_reason=policy_decision.deny_reason,
-                command_context=command_context,
-            )
+        if denial is not None:
+            return denial
 
         if not type_def.allows_relationship_type(relation):
             return self._deny(
@@ -775,52 +999,30 @@ class GovernedObjectRuntime:
                 command_context=command_context,
             )
 
-        conflict = self._check_version_conflict(
-            stored, "add_relationship", actor, command_context
-        )
-        if conflict is not None:
-            return conflict
-
-        existing = list_canonical_for_object(self._store, stored.id)
-        prospective = existing if any(r.relation == relation and r.target_id == target_id for r in existing) else (
-            existing + [canonical_relationship(stored.id, relation, target_id, target_type=target_type)]
-        )
-        admission = self._validate_mandate_candidate(stored, prospective, actor, 'add_relationship', command_context)
-        if admission is not None:
-            return admission
-        if any(r.relation == relation and r.target_id == target_id for r in existing):
-            return self._finalize(
-                CommandResult(
-                    decision=Decision.ALLOW,
-                    reason="relationship already present",
-                    action="add_relationship",
-                    object_id=stored.id,
-                    object_version=stored.version,
-                )
-            )
-
         with self._store.observation_transaction():
-            current = self._store.get(stored.id)
-            if current is None:
+            current, refusal = self._commit_refusal(
+                stored, actor, "add_relationship", command_context, lease
+            )
+            if refusal is not None:
+                return refusal
+            existing = list_canonical_for_object(self._store, current.id)
+            present = any(r.relation == relation and r.target_id == target_id for r in existing)
+            prospective = existing if present else (
+                existing + [canonical_relationship(current.id, relation, target_id, target_type=target_type)]
+            )
+            admission = self._validate_mandate_candidate(
+                current, prospective, actor, 'add_relationship', command_context)
+            if admission is not None:
+                return admission
+            if present:
                 return self._finalize(
                     CommandResult(
-                        decision=Decision.DENY,
-                        reason="not found",
+                        decision=Decision.ALLOW,
+                        reason="relationship already present",
                         action="add_relationship",
-                        deny_reason=DenyReason.NOT_FOUND.value,
+                        object_id=current.id,
+                        object_version=current.version,
                     )
-                )
-            conflict = self._check_version_conflict(
-                current, "add_relationship", actor, command_context
-            )
-            if conflict is not None:
-                return conflict
-            # A mandate change was admitted against ``stored``; a revision
-            # since then could make it widen the mandate.
-            if current.type == 'DelegatedMandate' and current.version != stored.version:
-                return self._conflict(
-                    current, actor, "add_relationship", expected_version=stored.version,
-                    actual_version=current.version, command_context=command_context,
                 )
             new_version = self._allocate_version(current)
             if new_version is None:
@@ -864,6 +1066,7 @@ class GovernedObjectRuntime:
         command: RemoveRelationship,
         actor: Actor,
         command_context: CommandContext | None = None,
+        lease: Reservation | None = None,
     ) -> CommandResult:
         stored = self._store.get(command.object_id or "")
         if stored is None:
@@ -875,10 +1078,6 @@ class GovernedObjectRuntime:
                     deny_reason=DenyReason.NOT_FOUND.value,
                 )
             )
-
-        type_def = bound_type_definition(self._types, stored)
-        if type_def is None:
-            return self._read_not_authorized(stored.id).model_copy(update={"action": command.action})
 
         relation = command.payload.get("relation", "")
         target_id = command.payload.get("target_id", "")
@@ -895,84 +1094,35 @@ class GovernedObjectRuntime:
                 command_context=command_context,
             )
 
-        auth, auth_deny = self._resolve_auth(command_context)
-        if auth_deny is not None:
-            return auth_deny
-
-        policy_decision = self._policy.evaluate(
-            actor,
-            "remove_relationship",
-            stored,
-            type_def,
-            application=auth.application if auth else None,
-            mandate=auth.mandate if auth else None,
-            resolved_mandate=auth.resolved_mandate if auth else None,
-            purpose=auth.purpose if auth else None,
+        type_def, auth, denial = self._authorize_mutation(
+            stored, actor, "remove_relationship", command_context
         )
-        if policy_decision.decision == Decision.DENY:
-            return self._deny(
-                stored.id,
-                stored.type,
-                actor,
-                "remove_relationship",
-                policy_decision.reason,
-                stored.state,
-                stored.state,
-                deny_reason=policy_decision.deny_reason,
-                command_context=command_context,
-            )
-
-        conflict = self._check_version_conflict(
-            stored, "remove_relationship", actor, command_context
-        )
-        if conflict is not None:
-            return conflict
-
-        existing = [
-            r
-            for r in self._store.list_for_source(stored.id)
-            if is_canonical(r) and r.relation == relation and r.target_id == target_id
-        ]
-        if not existing:
-            return self._finalize(
-                CommandResult(
-                    decision=Decision.ALLOW,
-                    reason="relationship not present",
-                    action="remove_relationship",
-                    object_id=stored.id,
-                    object_version=stored.version,
-                )
-            )
-
-        prospective = [r for r in list_canonical_for_object(self._store, stored.id)
-                       if not (r.relation == relation and r.target_id == target_id)]
-        admission = self._validate_mandate_candidate(stored, prospective, actor, 'remove_relationship', command_context)
-        if admission is not None:
-            return admission
+        if denial is not None:
+            return denial
 
         with self._store.observation_transaction():
-            current = self._store.get(stored.id)
-            if current is None:
+            current, refusal = self._commit_refusal(
+                stored, actor, "remove_relationship", command_context, lease
+            )
+            if refusal is not None:
+                return refusal
+            existing = list_canonical_for_object(self._store, current.id)
+            prospective = [r for r in existing
+                           if not (r.relation == relation and r.target_id == target_id)]
+            if len(prospective) == len(existing):
                 return self._finalize(
                     CommandResult(
-                        decision=Decision.DENY,
-                        reason="not found",
+                        decision=Decision.ALLOW,
+                        reason="relationship not present",
                         action="remove_relationship",
-                        deny_reason=DenyReason.NOT_FOUND.value,
+                        object_id=current.id,
+                        object_version=current.version,
                     )
                 )
-            conflict = self._check_version_conflict(
-                current, "remove_relationship", actor, command_context
-            )
-            if conflict is not None:
-                return conflict
-            # A mandate change was admitted against ``stored``; a revision
-            # since then could make it widen the mandate.
-            if current.type == 'DelegatedMandate' and current.version != stored.version:
-                return self._conflict(
-                    current, actor, "remove_relationship", expected_version=stored.version,
-                    actual_version=current.version, command_context=command_context,
-                )
+            admission = self._validate_mandate_candidate(
+                current, prospective, actor, 'remove_relationship', command_context)
+            if admission is not None:
+                return admission
             new_version = self._allocate_version(current)
             if new_version is None:
                 return self._version_space_exhausted(
@@ -1022,43 +1172,56 @@ class GovernedObjectRuntime:
             try:
                 self.require_delegation()
             except DelegationConfigurationError:
+                self._record_denial(
+                    command.object_id, actor, 'create', DenyReason.MANDATE_INVALID.value, command_context)
                 return self._finalize(CommandResult(
                     decision=Decision.DENY, reason='mandate authority unavailable',
                     deny_reason=DenyReason.MANDATE_INVALID.value,
                 ))
-            if not isinstance(command.payload.get('data'), dict):
-                return self._finalize(CommandResult(
-                    decision=Decision.DENY, reason='mandate authority unavailable',
-                    deny_reason=DenyReason.MANDATE_INVALID.value,
-                ))
-        type_def = self._types.get(command.object_type or "")
+        if not _is_name(command.object_type) or command.object_type not in self._types.list_types():
+            self._record_denial(
+                command.object_id, actor, 'create', DenyReason.SCHEMA_INVALID.value, command_context)
+            return self._finalize(CommandResult(
+                decision=Decision.DENY, reason='unknown object type', action='create',
+                object_id=command.object_id, deny_reason=DenyReason.SCHEMA_INVALID.value,
+            ))
+        type_def = self._types.get(command.object_type)
         data = dict(command.payload.get("data", {}))
         canonicalizer = self._extensions.canonicalizer_for(
             command.object_type or "", self._types
         )
         if canonicalizer is not None:
             data = canonicalizer.canonicalize_create(data)
+            if not holds_only_text(data):
+                return self._deny(
+                    command.object_id, command.object_type or "", actor, "create",
+                    "object data must be text", None, None,
+                    deny_reason=DenyReason.SCHEMA_INVALID,
+                )
         # A create always starts in the type's default state.
         state = type_def.default_state()
         requested_state = command.payload.get("state")
         relationships = _relationship_entries(command.payload.get("relationships"))
 
-        auth, auth_deny = self._resolve_auth(command_context)
-        if auth_deny is not None:
-            return auth_deny
-
-        policy_decision = self._policy.evaluate(
-            actor,
-            "create",
-            None,
-            type_def,
-            application=auth.application if auth else None,
-            mandate=auth.mandate if auth else None,
-            resolved_mandate=auth.resolved_mandate if auth else None,
-            purpose=auth.purpose if auth else None,
-            **self._child_scope_argument(command, type_def, data, relationships, auth),
-        )
-        if policy_decision.decision == Decision.DENY:
+        def authority_refusal() -> CommandResult | None:
+            auth, auth_deny = self._resolve_auth(command_context)
+            if auth_deny is not None:
+                self._record_denial(
+                    command.object_id, actor, 'create', auth_deny.deny_reason, command_context)
+                return auth_deny
+            policy_decision = self._gate.evaluate(
+                actor,
+                "create",
+                None,
+                type_def,
+                application=auth.application if auth else None,
+                mandate=auth.mandate if auth else None,
+                resolved_mandate=auth.resolved_mandate if auth else None,
+                purpose=auth.purpose if auth else None,
+                **self._child_scope_argument(command, type_def, data, relationships, auth),
+            )
+            if policy_decision.decision != Decision.DENY:
+                return None
             return self._deny(
                 command.object_id,
                 command.object_type or "",
@@ -1071,7 +1234,13 @@ class GovernedObjectRuntime:
                 command_context=command_context,
             )
 
+        refusal = authority_refusal()
+        if refusal is not None:
+            return refusal
+
         if self._store.identities_present([command.object_id]):
+            self._record_denial(
+                command.object_id, actor, 'create', DenyReason.IDENTITY_EXISTS.value, command_context)
             return self._finalize(
                 CommandResult(
                     decision=Decision.DENY,
@@ -1133,6 +1302,13 @@ class GovernedObjectRuntime:
             if self._governance is not None
             else None
         )
+
+        if governance_reference is not None and not is_text(governance_reference):
+            return self._deny(
+                command.object_id, command.object_type or "", actor, "create",
+                "governance reference is not valid Unicode", None, state,
+                deny_reason=DenyReason.SCHEMA_INVALID, command_context=command_context,
+            )
 
         # A create asserts only the new object's own outgoing relationships, each
         # once (REL-OWNER-001, REL-MULT-001).
@@ -1200,7 +1376,14 @@ class GovernedObjectRuntime:
             create_details["governance_reference"] = governance_reference
 
         with self._store.observation_transaction():
+            # Authority, and what a mandate may contain, as they are now.
+            refusal = authority_refusal() or self._validate_mandate_candidate(
+                obj, canonical_rels, actor, 'create', command_context)
+            if refusal is not None:
+                return refusal
             if self._store.identities_present([command.object_id]):
+                self._record_denial(
+                    command.object_id, actor, 'create', DenyReason.IDENTITY_EXISTS.value, command_context)
                 return self._finalize(
                     CommandResult(
                         decision=Decision.DENY,
@@ -1253,7 +1436,7 @@ class GovernedObjectRuntime:
         # (AUTH-ORDER-001, AUTH-DISCLOSE-001).
         stored = self._store.get(command.object_id or "")
         if stored is not None:
-            denied = self._read_denial(stored, actor, command_context)
+            denied = self._read_denial(stored, actor, command_context, record=True)
             if denied is not None:
                 return denied
         try:
@@ -1276,6 +1459,8 @@ class GovernedObjectRuntime:
             )
 
         if obj is None:
+            self._record_denial(
+                command.object_id, actor, "read", DenyReason.NOT_FOUND.value, command_context)
             return self._finalize(
                 CommandResult(
                     decision=Decision.DENY,
@@ -1286,23 +1471,21 @@ class GovernedObjectRuntime:
             )
 
         type_def = self._types.get(obj.type)
-        denied = self._read_denial(obj, actor, command_context)
+        denied = self._read_denial(obj, actor, command_context, record=True)
         if denied is not None:
             return denied
 
         fields = command.payload.get("fields") or []
-        data, denied_fields = self._project_read(obj, actor, fields)
+        auth, auth_deny = self._resolve_auth(command_context)
+        if auth_deny is not None:
+            return auth_deny
+        view = self._shaper.view(obj, actor, auth, fields)
+        data, denied_fields = view.data, view.withheld
 
         if denied_fields and not data:
-            return self._deny(
-                obj.id,
-                obj.type,
-                actor,
-                "read",
-                "access denied",
-                obj.state,
-                obj.state,
-            )
+            self._record_denial(
+                obj.id, actor, "read", DenyReason.READ_NOT_AUTHORIZED.value, command_context)
+            return self._read_not_authorized(obj.id)
 
         reason = "read permitted"
         if denied_fields:
@@ -1312,6 +1495,8 @@ class GovernedObjectRuntime:
             obj, actor, "read", obj.state, obj.state, reason, command_context=command_context
         )
         self._store.append(event)
+        # Recorded as it is, returned as every other event is returned.
+        event = self._shaper.event(event, obj, actor, auth, current=view)[0]
         return self._finalize(
             CommandResult(
                 decision=Decision.ALLOW,
@@ -1339,17 +1524,28 @@ class GovernedObjectRuntime:
         obj: GovernedObject,
         actor: Actor,
         command_context: CommandContext | None,
+        *,
+        record: bool = False,
     ) -> CommandResult | None:
+        """Why ``actor`` may not read ``obj``. ``record`` is set where this
+        refuses a read request, not where it only decides what to disclose."""
+
+        def recorded(cause: str | None) -> None:
+            if record:
+                self._record_denial(obj.id, actor, "read", cause, command_context)
+
         # Resolve independent context errors identically for either binding.
         auth, auth_deny = self._resolve_auth(command_context)
         if auth_deny is not None:
+            recorded(auth_deny.deny_reason)
             if auth_deny.deny_reason == DenyReason.MANDATE_INVALID.value:
                 return self._read_not_authorized(obj.id)
             return auth_deny
         if not self._types.supports_type_version(obj.type, obj.type_version):
+            recorded(DenyReason.TYPE_VERSION_UNSUPPORTED.value)
             return self._read_not_authorized(obj.id)
         type_def = self._types.get(obj.type)
-        policy_decision = self._policy.evaluate(
+        policy_decision = self._gate.evaluate(
             actor,
             "read",
             obj,
@@ -1360,6 +1556,8 @@ class GovernedObjectRuntime:
             purpose=auth.purpose if auth else None,
         )
         if policy_decision.decision == Decision.DENY:
+            cause = policy_decision.deny_reason
+            recorded(cause.value if cause else DenyReason.READ_NOT_AUTHORIZED.value)
             return self._read_not_authorized(obj.id)
         return None
 
@@ -1368,6 +1566,7 @@ class GovernedObjectRuntime:
         command: Command,
         actor: Actor,
         command_context: CommandContext | None = None,
+        lease: Reservation | None = None,
     ) -> CommandResult:
         stored = self._store.get(command.object_id or "")
         if stored is None:
@@ -1380,37 +1579,10 @@ class GovernedObjectRuntime:
                 )
             )
 
-        type_def = bound_type_definition(self._types, stored)
-        if type_def is None:
-            return self._read_not_authorized(stored.id).model_copy(update={"action": command.action})
         action = command.action
-
-        auth, auth_deny = self._resolve_auth(command_context)
-        if auth_deny is not None:
-            return auth_deny
-
-        policy_decision = self._policy.evaluate(
-            actor,
-            action,
-            stored,
-            type_def,
-            application=auth.application if auth else None,
-            mandate=auth.mandate if auth else None,
-            resolved_mandate=auth.resolved_mandate if auth else None,
-            purpose=auth.purpose if auth else None,
-        )
-        if policy_decision.decision == Decision.DENY:
-            return self._deny(
-                stored.id,
-                stored.type,
-                actor,
-                action,
-                policy_decision.reason,
-                stored.state,
-                stored.state,
-                deny_reason=policy_decision.deny_reason,
-                command_context=command_context,
-            )
+        type_def, auth, denial = self._authorize_mutation(stored, actor, action, command_context)
+        if denial is not None:
+            return denial
 
         candidate = stored.model_copy(update={'state': type_def.transition_target(stored.state, action) or stored.state})
         admission = self._validate_mandate_candidate(
@@ -1437,7 +1609,10 @@ class GovernedObjectRuntime:
                 stored.id, actor.id, command_context.idempotency_key
             )
             if receipt is not None:
-                if receipt.request_hash != fingerprint:
+                if receipt.request_hash != fingerprint or (
+                    command_context.expected_version is None
+                    and self._was_conditional(stored.id, receipt.result.object_version)
+                ):
                     return self._deny(
                         stored.id, stored.type, actor, action,
                         "idempotency key already used for a different request",
@@ -1526,14 +1701,47 @@ class GovernedObjectRuntime:
         if new_version is None:
             return self._version_space_exhausted(obj, actor, action, command_context)
         previous_state = obj.state
-        adapter_result = adapter.adapter_execute(obj, command, ctx)
+        # An external effect needs the reservation to still be ours.
+        if lease is None or not self._reservations.holds(lease):
+            return self._busy(stored, actor, action, command_context)
+        try:
+            adapter_result = adapter.adapter_execute(obj, command, ctx)
+        except BaseException as exc:
+            self._reservations.abandon(lease, EFFECT_UNKNOWN, type(exc).__name__)
+            raise
+        # Whether the adapter may have changed something outside the runtime.
+        # One that declined to act, or reported its own failure, did not.
+        effect = adapter_result is not None and (
+            adapter_result.success or adapter_result.failure not in (
+                AdapterFailure.INVALID, AdapterFailure.PROVIDER))
+        try:
+            result, committed = self._commit_transition(
+                command, actor, command_context, lease, stored, obj, adapter_result,
+                type_def, checks, new_version, previous_state, fingerprint,
+            )
+        except BaseException as exc:
+            if effect:
+                self._reservations.abandon(lease, EFFECT_UNKNOWN, type(exc).__name__)
+            raise
+        if effect and not committed:
+            self._reservations.abandon(
+                lease, EFFECT_NOT_COMMITTED,
+                result.deny_reason or result.conflict_reason or result.decision.value)
+        return result
 
+    def _commit_transition(
+        self, command, actor, command_context, lease, stored, obj, adapter_result,
+        type_def, checks, new_version, previous_state, fingerprint,
+    ) -> tuple[CommandResult, bool]:
+        """The result of the adapter's proposal, and whether it was committed."""
+        action = command.action
+        provider_relationships = None
         if adapter_result is not None:
             if not adapter_result.success:
                 if adapter_result.failure == AdapterFailure.INVALID:
                     return self._adapter_rejected(
                         obj, actor, action, adapter_result, checks, command_context
-                    )
+                    ), False
                 if adapter_result.failure == AdapterFailure.PROVIDER:
                     err = ProviderError(
                         adapter_result.error_message or "provider failed",
@@ -1541,33 +1749,49 @@ class GovernedObjectRuntime:
                     )
                     return self._provider_failure(
                         obj.id, obj.type, actor, action, err, checks=checks
-                    )
+                    ), False
                 return self._adapter_result_invalid(
                     obj, actor, action, "adapter failure has no failure classification",
                     checks, command_context, adapter_result=adapter_result,
-                )
+                ), False
             if adapter_result.failure is not None:
                 return self._adapter_result_invalid(
                     obj, actor, action, "adapter reported success with a failure classification",
                     checks, command_context, adapter_result=adapter_result,
-                )
+                ), False
             proposed = adapter_result.object
             if proposed is None:
                 return self._adapter_result_invalid(
                     obj, actor, action, "adapter reported success without a resulting object",
                     checks, command_context,
-                )
+                ), False
+            problem = _substituted(stored, proposed)
+            if problem is not None:
+                return self._adapter_result_invalid(
+                    stored, actor, action, problem, checks, command_context,
+                ), False
+            links = adapter_result.relationships or ()
+            if not holds_only_text((
+                    proposed.state, proposed.data, proposed.metadata, proposed.policy,
+                    proposed.contract, proposed.storage_ref,
+                    # Not dumped: a value that holds itself cannot be.
+                    [(r.source_id, r.relation, r.target_id, r.target_type, r.metadata)
+                     for r in links])):
+                return self._deny(
+                    stored.id, stored.type, actor, action, "adapter result holds invalid text",
+                    stored.state, stored.state, checks,
+                    deny_reason=DenyReason.SCHEMA_INVALID, command_context=command_context,
+                ), False
+            problem = self._proposal_problem(type_def, previous_state, action, proposed, links)
+            if problem is not None:
+                return self._adapter_result_invalid(
+                    stored, actor, action, problem, checks, command_context,
+                ), False
             # The runtime alone issues Object Versions; any adapter-proposed
             # version is discarded. An accepted transition is a revision even
             # when its resulting values equal the prior ones.
             obj = proposed.model_copy(update={"version": new_version})
-            if adapter_result.relationships:
-                binding = obj.metadata.get("provider_binding", {})
-                pname = binding.get("provider_name") or binding.get("provider")
-                if pname:
-                    self._rel_sync.sync_provider_relationships(
-                        obj.id, adapter_result.relationships, provider_name=pname
-                    )
+            provider_relationships = adapter_result.relationships
             if command_context and command_context.correlation_id:
                 obj = self._observations.record_governed_echo(
                     obj,
@@ -1586,29 +1810,39 @@ class GovernedObjectRuntime:
                     obj.state,
                     obj.state,
                     checks,
-                )
+                ), False
+            # Stored by an earlier release: not to be copied into history.
+            if not holds_only_text(obj.data):
+                return self._deny(
+                    stored.id, stored.type, actor, action, "stored object holds invalid text",
+                    stored.state, stored.state, checks,
+                    deny_reason=DenyReason.SCHEMA_INVALID, command_context=command_context,
+                ), False
             obj = obj.model_copy(update={"state": new_state, "version": new_version})
 
         with self._store.observation_transaction():
-            current = self._store.get(obj.id)
-            if current is None:
-                return self._finalize(
-                    CommandResult(
-                        decision=Decision.DENY,
-                        reason="not found",
-                        action=action,
-                        deny_reason=DenyReason.NOT_FOUND.value,
+            current, refusal = self._commit_refusal(stored, actor, action, command_context, lease)
+            if refusal is None and current.version != stored.version:
+                refusal = self._conflict(
+                    current, actor, action, expected_version=stored.version,
+                    actual_version=current.version, command_context=command_context,
+                )
+            if refusal is None:
+                refusal = self._validate_mandate_candidate(
+                    current.model_copy(update={'state': new_state}),
+                    list_canonical_for_object(self._store, current.id), actor, action, command_context,
+                )
+            if refusal is not None:
+                return refusal, False
+            obj = obj.model_copy(update={
+                "metadata": _merged_metadata(stored.metadata, obj.metadata, current.metadata)})
+            if provider_relationships:
+                binding = obj.metadata.get("provider_binding", {})
+                pname = binding.get("provider_name") or binding.get("provider")
+                if pname:
+                    self._rel_sync.sync_provider_relationships(
+                        obj.id, provider_relationships, provider_name=pname
                     )
-                )
-            if current.version != stored.version:
-                return self._conflict(
-                    current,
-                    actor,
-                    action,
-                    expected_version=stored.version,
-                    actual_version=current.version,
-                    command_context=command_context,
-                )
             self._store.save(obj)
 
             event = self._allow_event(
@@ -1650,7 +1884,38 @@ class GovernedObjectRuntime:
                     command_id=command_context.command_id,
                     correlation_id=command_context.correlation_id,
                 )
-        return result
+        return result, True
+
+    def _proposal_problem(
+        self, type_def: ObjectTypeDefinition, previous_state: str, action: str,
+        proposed: GovernedObject, links: Sequence[Relationship],
+    ) -> str | None:
+        """Why an adapter's proposed state and values may not be accepted, or
+        None. The lifecycle and data rules are the type's (TYPE-VALID-001),
+        whatever the adapter has checked itself."""
+        if proposed.state != type_def.transition_target(previous_state, action):
+            return "adapter result is not in the declared target state"
+        objects = (proposed.data, proposed.metadata, proposed.policy, proposed.contract,
+                   *(link.metadata for link in links))
+        if not (all(isinstance(value, dict) and is_json_value(value) for value in objects)
+                and (proposed.storage_ref is None or is_text(proposed.storage_ref))):
+            return "adapter result holds a value with no JSON form"
+        portable = portable_type_of(type_def)
+        if portable is not None:
+            valid = not data_problems(portable, proposed.data, partial=False)
+        else:
+            valid = self._schema.validate(type_def, proposed.data)[0]
+        return None if valid else "adapter result does not match the type's schema"
+
+    def _was_conditional(self, object_id: str, version: int | None) -> bool:
+        """Whether the accepted change behind a receipt carried a precondition.
+        An earlier release left it out of the request hash, so the event that
+        issued the receipt's Object Version is what tells."""
+        return any(
+            (event.details.get("command_context") or {}).get("expected_version") is not None
+            for event in self._store.list_accepted_for_object(object_id)
+            if event.object_version == version
+        )
 
     def require_delegation(self):
         if self._delegation is None:
@@ -1687,6 +1952,8 @@ class GovernedObjectRuntime:
         return self.require_delegation().scope_decoder(scoped_to, store)
 
     def _validate_delegation_binding(self, obj):
+        if not self._gate.resolves(obj):
+            raise ValueError('mandate governance reference does not resolve')
         configuration = self.require_delegation()
         configuration.validate(self._types, self._adapters, self._extensions, obj)
         mandate = materialize_mandate(obj, self._store, scope_decoder=configuration.scope_decoder)
@@ -1735,6 +2002,12 @@ class GovernedObjectRuntime:
             if action == 'activate' and mandate.principal_id != actor.id:
                 raise ValueError('only the principal activates a mandate')
             if action == 'create':
+                targets = mandate.scope.object_ids or mandate.scope.relationship_constraints
+                if obj.data.get('scope') and targets and not any(r.relation == SCOPED_TO for r in relationships):
+                    return self._deny(obj.id, obj.type, actor, action,
+                                      'mandate scope relationships must match its declared scope',
+                                      obj.state, obj.state, deny_reason=DenyReason.RELATIONSHIP_INVALID,
+                                      command_context=command_context)
                 # An actor delegates only its own authority, and a create made
                 # under a mandate derives from that mandate.
                 if mandate.principal_id != actor.id:
@@ -1785,8 +2058,7 @@ class GovernedObjectRuntime:
             auth.mandate_id, auth.mandate.id if auth.mandate else None,
             auth.resolved_mandate.mandate_id if auth.resolved_mandate else None,
         )
-        if any(value is not None and (not isinstance(value, str) or not value)
-               for value in (*app_values, *mandate_values)):
+        if any(value is not None and not _is_name(value) for value in (*app_values, *mandate_values)):
             raise AuthorizationContextError()
         app_ids = {value for value in app_values if value is not None}
         mandate_ids = {value for value in mandate_values if value is not None}
@@ -1811,7 +2083,7 @@ class GovernedObjectRuntime:
             for value, reason in ((command_context.application_id, DenyReason.APPLICATION_UNKNOWN),
                                   (command_context.mandate_id, DenyReason.MANDATE_INVALID),
                                   (command_context.purpose, DenyReason.MANDATE_INVALID)):
-                if value is not None and (not isinstance(value, str) or not value):
+                if value is not None and not _is_name(value):
                     return None, self._finalize(CommandResult(
                         decision=Decision.DENY, reason='authorization context unavailable', deny_reason=reason.value,
                     ))
@@ -1960,7 +2232,7 @@ class GovernedObjectRuntime:
         actor: Actor,
         action: str,
         *,
-        expected_version: int,
+        expected_version: int | None,
         actual_version: int,
         command_context: CommandContext | None = None,
     ) -> CommandResult:
@@ -1987,7 +2259,7 @@ class GovernedObjectRuntime:
             object_version=actual_version,
             details=details,
         )
-        self._store.append(event)
+        self._audit(event)
         return self._finalize(
             CommandResult(
                 decision=Decision.CONFLICT,
@@ -2009,7 +2281,11 @@ class GovernedObjectRuntime:
             return None
         meta = command_context.to_metadata()
         if command_context.mandate_id:
-            mandate = self._mandate_resolver.resolve(command_context.mandate_id)
+            try:
+                mandate = self._mandate_resolver.resolve(command_context.mandate_id)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                # An unusable mandate is recorded by identity alone.
+                mandate = None
             if mandate is not None:
                 meta["principal_id"] = mandate.principal_id
         return meta
@@ -2051,8 +2327,11 @@ class GovernedObjectRuntime:
                     "deny_reason": DenyReason.PROVIDER_FAILED.value,
                 },
             )
-            self._store.append(event)
+            self._audit(event)
             events = [event]
+        else:
+            # The result of a read carries no event; the record is kept anyway.
+            self._record_denial(object_id, actor, action, DenyReason.PROVIDER_FAILED.value, None)
         return self._finalize(
             CommandResult(
                 decision=Decision.DENY,
@@ -2129,7 +2408,7 @@ class GovernedObjectRuntime:
             object_version=version,
             details=details,
         )
-        self._store.append(event)
+        self._audit(event)
         return self._finalize(
             CommandResult(
                 decision=Decision.DENY,
@@ -2143,6 +2422,38 @@ class GovernedObjectRuntime:
                 events=[event],
                 validation_checks=checks or [],
             )
+        )
+
+    def _record_denial(
+        self, object_id: Any, actor: Actor, action: Any, cause: str | None,
+        command_context: CommandContext | None,
+    ) -> None:
+        """Record, with its real cause, a denial whose result says less. A
+        denial naming no stored object is kept with the others of its kind, not
+        under the name the caller gave."""
+        stored = self._store.get(object_id) if _is_name(object_id) else None
+        details: dict = {"deny_reason": cause}
+        if stored is None and is_text(object_id):
+            details["requested_object_id"] = object_id
+        # Identifiers as given: resolving them again may be what failed.
+        if command_context is not None and context_problem(command_context) is None:
+            details["command_context"] = command_context.to_metadata()
+        action = action if is_text(action) else ""
+        self._audit(GovernanceEvent(
+            object_id=stored.id if stored else "",
+            object_type=stored.type if stored else "",
+            actor_id=actor.id, actor_type=actor.type.value, action=action,
+            decision=Decision.DENY, event_type=f"object.{action}.denied",
+            previous_state=stored.state if stored else None,
+            new_state=stored.state if stored else None,
+            reason="denied", object_version=stored.version if stored else 1, details=details,
+        ))
+
+    def _audit(self, event: GovernanceEvent) -> None:
+        """Record a request that changed nothing."""
+        self._store.append_audit(
+            event, per_object=self._limits.max_audit_records_per_object,
+            total=self._limits.max_audit_records,
         )
 
     def _allow_event(

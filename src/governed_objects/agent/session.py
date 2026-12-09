@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from governed_objects.domain.command import Command, ReadObject
 from governed_objects.domain.command_context import CommandContext
-from governed_objects.domain.models import Actor, CommandResult, Decision, GovernanceEvent, GovernedObject
+from governed_objects.domain.models import Actor, CommandResult, GovernanceEvent, GovernedObject
 from governed_objects.domain.traversal import TraversalResult
 from governed_objects.policy.context import AuthorizationContext, AuthorizationContextError
 from governed_objects.runtime.runtime import GovernedObjectRuntime
@@ -104,8 +104,5 @@ class GovernedAgentSession:
         )
 
     def history(self, object_id: str) -> list[GovernanceEvent]:
-        """Return event history only if read is authorized."""
-        read = self.read(object_id)
-        if read.decision != Decision.ALLOW:
-            return []
-        return self._runtime.history(object_id)
+        """Canonical History if read is authorized, shaped as a read."""
+        return self._runtime.read_history(self._actor, object_id, command_context=self._ctx())

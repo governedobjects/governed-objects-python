@@ -32,12 +32,10 @@ def detach_from_provider(
     except ProviderError:
         pass
 
-    binding = ProviderBinding.from_metadata(obj.metadata)
-    metadata = dict(obj.metadata)
-    metadata.pop("provider_binding", None)
-    if binding:
-        metadata["detached_from"] = binding.model_dump(exclude_none=True)
+    def detach(metadata: dict) -> None:
+        binding = ProviderBinding.from_metadata(metadata)
+        metadata.pop("provider_binding", None)
+        if binding:
+            metadata["detached_from"] = binding.model_dump(exclude_none=True)
 
-    detached = obj.model_copy(update={"metadata": metadata})
-    store.save(detached)
-    return detached
+    return store.update_metadata(object_id, detach)

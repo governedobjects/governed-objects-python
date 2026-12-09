@@ -106,8 +106,14 @@ class DelegationValidator:
         if not scope_within(spec.scope, ceiling.scope, self._store):
             violations.append(DelegationViolation.SCOPE_EXPANSION)
 
+        # A restriction that leaves no purpose admits no child at all.
+        exhausted = parent_mandate is not None and not ceiling.purposes and getattr(
+            parent_mandate, "purpose_restricted", False
+        )
         # Naming no purpose would be broader than any named set.
-        if ceiling.purposes and (not spec.purposes or not spec.purposes.issubset(ceiling.purposes)):
+        if exhausted:
+            violations.append(DelegationViolation.PURPOSE_EXPANSION)
+        elif ceiling.purposes and (not spec.purposes or not spec.purposes.issubset(ceiling.purposes)):
             violations.append(DelegationViolation.PURPOSE_EXPANSION)
 
         if not _time_subset(

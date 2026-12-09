@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Brafford Labs, LLC
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.0"
+  # SHA-256 of the uv executable in uv-x86_64-unknown-linux-gnu.tar.gz of that release.
+  UV_BINARY_SHA256: "3e801df892439f5cde65d8b51ea69b69abff199ef37cc3cae4481be15d592df0"
+  UV_PYTHON_DOWNLOADS: never
+  # The published conformance suite the README claim refers to. Update the tag, the
+  # commit and the claim in README.md together.
+  SUITE_TAG: v0.3.0
+  SUITE_COMMIT: 45ae7b04792854f6fc3f4d696e1aa47596275749
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and newest versions that pyproject.toml declares.
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install uv (pinned, hash checked)
+        run: |
+          dir="$RUNNER_TEMP/uv-bin"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/uv.tar.gz" \
+            "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/uv.tar.gz" -O uv-x86_64-unknown-linux-gnu/uv > "$dir/uv"
+          echo "$UV_BINARY_SHA256  $dir/uv" | sha256sum --check --strict
+          chmod +x "$dir/uv"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Install the locked environment
+        env:
+          UV_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          uv sync --frozen --extra dev
+          .venv/bin/python -c 'import sys; print(sys.version); assert "%d.%d" % sys.version_info[:2] == "${{ matrix.python }}"'
+
+      - name: Tests (default property profile)
+        run: uv run --frozen --no-sync pytest
+
+      - name: README example
+        run: |
+          mkdir -p "$RUNNER_TEMP/example"
+          python -I - README.md "$RUNNER_TEMP/example" <<'PY'
+          import pathlib, re, sys
+          readme, out = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), pathlib.Path(sys.argv[2])
+          code = re.search(r"^## Example$.*?^```python\n(.*?)^```$", readme, re.M | re.S).group(1)
+          lines = code.splitlines()
+          expected = [after.strip()[2:] for line, after in zip(lines, lines[1:])
+                      if line.startswith("print(") and after.startswith("# ")]
+          assert expected, "the example states no expected output"
+          (out / "example.py").write_text(code, encoding="utf-8")
+          (out / "expected.txt").write_text("".join(e + "\n" for e in expected), encoding="utf-8")
+          PY
+          .venv/bin/python "$RUNNER_TEMP/example/example.py" | tee "$RUNNER_TEMP/example/actual.txt"
+          diff -u "$RUNNER_TEMP/example/expected.txt" "$RUNNER_TEMP/example/actual.txt"
+
+      - name: Fetch the published conformance suite
+        run: |
+          git clone --depth 1 --branch "$SUITE_TAG" \
+            https://github.com/governedobjects/governed-objects-conformance "$RUNNER_TEMP/suite"
+          test "$(git -C "$RUNNER_TEMP/suite" rev-parse HEAD)" = "$SUITE_COMMIT"
+
+      - name: Conformance run; the README claim holds
+        env:
+          CONFORMANCE_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          results="$RUNNER_TEMP/results"
+          (
+            cd "$RUNNER_TEMP/suite"
+            python -B -m runner --adapter-command "'$GITHUB_WORKSPACE/conformance-adapter/launch.sh'" --output-dir "$results"
+            python -B -m runner --verify-bundle "$results"
+          )
+          python -I - README.md "$results/results-bundle.json" <<'PY'
+          import json, re, sys
+          readme = open(sys.argv[1], encoding="utf-8").read()
+          bundle = json.load(open(sys.argv[2], encoding="utf-8"))
+          def flat(text):
+              return " ".join(text.replace("`", "").split())
+          quotes = [flat(re.sub(r"^> ?", "", block, flags=re.M))
+                    for block in re.findall(r"(?:^>.*\n)+", readme, re.M)]
+          claims = [q for q in quotes if "passes the Governed Objects Conformance Suite" in q]
+          assert len(claims) == 1, f"expected one claim quoted in the README, found {len(claims)}"
+          if not bundle["claim_supporting"]:
+              raise SystemExit(f"the run supports no claim: {bundle['claim_support_blockers']}")
+          actual = flat(bundle["claim_text"])
+          if actual != claims[0]:
+              raise SystemExit(f"claim differs\nREADME: {claims[0]}\nrun:    {actual}")
+          print(actual)
+          PY

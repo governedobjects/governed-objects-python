@@ -1,5 +1,116 @@
 # Changelog
 
+## 0.4.0 (2026-12-09)
+
+Hardening release: enforcement points, read rules, restoration governance, transactions and resource limits, with property and fuzz testing.
+
+### Security fixes
+
+- Field read rules and mandate or application limits not applied on every read path.
+- Denials that told a requester without read authority something about the object.
+- Import and restoration not evaluated by policy, and restored objects not rechecked against governance.
+- Domain adapter results, repair and a relationship helper that could change state outside the governed rules.
+- Malformed commands, contexts and mandate declarations that were not refused.
+- Concurrent changes that could repeat an external effect or overwrite each other.
+- Import, decoding, traversal and denial records without bounds.
+- Text that is not valid Unicode.
+- A withheld lifecycle state reflected in query and read results.
+- Closed exports that were not checked for closure.
+- History reads that showed the records of other requesters' refused requests.
+- Traversal and artifact decoding that could use more than their limits suggest.
+
+Found through independent reviews using other AI models, and through property-based and fuzz testing.
+
+### Behaviour changes
+
+Denials:
+
+- A requester that may not read the target now gets the same `AUTHORIZATION_DENIED` / `READ_NOT_AUTHORIZED` for any policy refusal of add relationship, remove relationship, transition, state change or domain action. Readers still get the specific reason.
+- A read with every field withheld returns `AUTHORIZATION_DENIED` / `READ_NOT_AUTHORIZED`.
+
+Reads:
+
+- Type `field_access` is enforced on every read path, using the authority in effect (actor, mandate chain and application). Subtypes inherit parent rules and can only add restrictions.
+- Custom read filters receive an actor with narrowed capabilities.
+- Export refuses an object when any field it must carry, current or historical, is unreadable.
+- `materialize` with an actor is a governed read. Agent session and tool history are governed.
+- Which fields are withheld follows from the type and the request, not from which fields the object holds. A read that withholds a field and has no data to return is refused.
+- `read_history`, agent session history and `get_history` return accepted changes only.
+- A `state=` query filter does not match an object whose lifecycle state the requester may not read, and now applies without `object_type`.
+- With `object_type`, a `state=` query does not look up or load objects of a type whose lifecycle state the requester may not read.
+- A query filter that is not a Unicode string raises `QueryRefused` (a `ValueError`, code `SCHEMA_INVALID`).
+- A read result's event does not carry a withheld lifecycle state.
+- `closed=True` export refuses (`BUNDLE_CLOSURE_VIOLATED`) unless every current relationship target is selected.
+
+Writes, repair and restoration:
+
+- Repair is limited to canonical-authoritative fields, or fields whose latest review kept the canonical value.
+- `RelationshipSyncService.add_local_relationship` is removed.
+- A domain adapter cannot return a different object.
+- An adapter result's `policy`, `contract`, `storage_ref` and relationship metadata are checked like its data. A provider view holding a value with no JSON form is not kept.
+- A domain adapter's result must be in the declared target state, match the type's schema or portable data rules, and hold only JSON values (`ADAPTER_RESULT_INVALID`).
+- A portable state action with a non-object `set` is refused.
+- A direct import entry with contradictory content is `MALFORMED_ARTIFACT`.
+- Observation commits recheck the governance reference.
+- Import is evaluated by the policy evaluator; a scoped mandate cannot import.
+- Restored objects whose governance reference no longer resolves refuse governed operations, observations and repair.
+- Malformed commands and contexts, and a non-integer `expected_version`, are refused.
+- Direct mandate creation needs `scoped_to` links for declared scope targets. A child mandate cannot widen an empty purpose intersection.
+
+Concurrency:
+
+- A change first reserves the object. Another writer waits (`contention_wait_seconds`, default 5), then gets `CONFLICT`. A reservation lasts `lease_seconds` (default 60). Both are settable.
+- An unconditional transition that overlaps another change is judged against the newer state and may be accepted. Conditional requests conflict as before.
+- Overlapping identical relationship changes give one accepted change and one no-op. Overlapping retries with one idempotency key run the effect once.
+- Authority revoked while a change is in progress now refuses it.
+- `uncommitted_changes()` lists changes that reached or may have reached a backing system without being committed.
+- `detach_provider` returns the object as it is now.
+
+Limits:
+
+- Import limits match the Go runtime: `max_objects`, `max_events_per_object`, `max_relationship_entries_per_object`, `max_bundle_bytes` and the three artifact limits. Over them: `IMPORT_LIMIT_EXCEEDED`.
+- `traverse` caps depth, results and objects examined, and signals a cut-off with `truncated`.
+- The objects-examined limit applies to every object a traversal looks at.
+- Once the objects-examined limit has cut a traversal off, it looks up no further relationships.
+- `Limits` refuses values that are not finite (`ValueError`).
+- Decoding an artifact with heavily escaped strings no longer uses memory far beyond its size.
+- A type whose `extends` is cyclic no longer recurses.
+
+Denial records:
+
+- Records of refused and conflicting requests are kept in a new table, capped per object and in total. Overflow is visible (`audit.overflow` in `history()`, and `audit_records_dropped()`). More denials are recorded than before, reads included.
+
+Text:
+
+- Strings that are not valid Unicode are refused on writes and on import, and in type definitions (`ValueError`). Export refuses rather than repairs.
+- This includes an importing actor, a governance reference and configuration (`ValueError` at construction), and provider observations.
+
+### Upgrade notes
+
+- **Do not run old and new versions against one database file.** An old version does not respect reservations and does not see the new denial records.
+- **Reading the cause of a denial.** Hosts, including agent hosts, read it in trusted code from `runtime.history(object_id)`: the `DENY` record's `details['deny_reason']` and `reason`. Keep the cause out of that requester's tool results and model context. Decisions to retry, escalate or renew a mandate belong in host code.
+- **Some denials record no cause:** refused exports and imports; `materialize` with an actor returning nothing; objects left out by `query`, `related` and `traverse`; refused observations and repairs (some appear in their own records); malformed commands naming no stored object. Records beyond the caps are dropped.
+- If an adapter or provider call can take more than 60 seconds, set a longer `lease_seconds`, or its change cannot be committed.
+- A crash after an external effect leaves no canonical record. A retry may repeat the effect.
+- Tools that read denial rows directly from the `events` table must read `audit_events` too, or use `history()`. Wrappers around, or replacements of, `SQLiteStore` need its new methods.
+- To read a protected field through an application or mandate, the capability must be listed on the application and on every mandate in the chain.
+- Export needs a requester with read authority over every field.
+- Changing a governance reference blocks objects restored under the old one until it resolves again. There is no rebind operation.
+- To keep pushing a field to a provider with repair, mark it `CANONICAL_AUTHORITATIVE`.
+- Pass `limits=runtime.limits` to `decode_artifact` to apply raised limits. Authorize the uploader before decoding.
+- A traversal cut off by the objects-examined limit can hint that a readable object has very many neighbours.
+- Data stored by an earlier release with invalid text is not searched for or repaired. An object holding it may refuse changes and export, and may have no repair inside the runtime.
+- Authority may be evaluated more than once for one change.
+- A read reports `partial read` wherever a field rule keeps a requested field from the requester, whether or not the object holds that field, and is refused if it then has no data to return.
+- Python 3.11.4 or later is required (was 3.11).
+- **History:** code that read denials, conflicts, reads or `audit.overflow` from `read_history` must use the trusted `history()`. History written by an old release without accepted-history positions no longer appears in `read_history`.
+- **Adapters:** results are held to the declared schema even where the adapter's own `validate_create` is looser (create still asks only the adapter). An object that already breaks the schema can only take an adapter change that repairs it.
+- A requester that cannot read lifecycle state gets no results for any `state=` filter.
+- For a closed export, select every target, or pass `closed=False`.
+- `truncated` may now be set where unreadable neighbours fill the objects limit at the depth or result limit.
+- `Limits` and `TypeScopedGovernance` can raise `ValueError` at construction.
+- A provider observation holding invalid text, or a value with no JSON form (for example a non-finite number, a date or a non-string key), is dropped silently; the previous observation, if any, stays.
+
 ## 0.3.1 (2026-12-04)
 
 Completes the security fixes in 0.3.0; an independent follow-up review found that several applied only to some entry points.

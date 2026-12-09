@@ -31,6 +31,7 @@ never part of accepted Canonical History.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Mapping
@@ -43,6 +44,11 @@ from governed_objects.interchange import (
     HISTORY_POSITION_MODEL,
     IMPORT_SPEC_REVISIONS,
 )
+from governed_objects.domain.validation import is_json_value, is_text
+from governed_objects.limits import Limits
+from governed_objects.policy.context import AuthorizationContext
+from governed_objects.policy.evaluator import CapabilityPolicyEvaluator, PolicyEvaluator
+from governed_objects.types.schema import ObjectTypeDefinition
 from governed_objects.interchange.types import (
     ACTION_LIFECYCLE,
     ACTION_STATE,
@@ -103,6 +109,8 @@ GOVERNANCE_REFERENCE_MISSING = "GOVERNANCE_REFERENCE_MISSING"
 UNRESOLVED_GOVERNANCE_REFERENCE = "UNRESOLVED_GOVERNANCE_REFERENCE"
 UNSUPPORTED_SEMANTIC_FEATURE = "UNSUPPORTED_SEMANTIC_FEATURE"
 BUNDLE_CLOSURE_VIOLATED = "BUNDLE_CLOSURE_VIOLATED"
+# A resource limit of this runtime, not a property of the representation.
+IMPORT_LIMIT_EXCEEDED = "IMPORT_LIMIT_EXCEEDED"
 
 # Native Object Versions are SQLite INTEGER (signed 64-bit) values issued from
 # 1 upward. A portable token is representable only if it is the canonical
@@ -221,6 +229,11 @@ class _Staged:
 def native_version(token: Any, identity: str, position: int | None = None) -> int:
     """Parse a portable token into the native Object Version, refusing any
     token whose native value would not re-render to the same string."""
+    if isinstance(token, str) and len(token) > len(str(_NATIVE_VERSION_MAX)) and _TOKEN.match(token):
+        raise ImportRefused(
+            UNSUPPORTED_OBJECT_VERSION_REPRESENTATION,
+            "token exceeds the native signed 64-bit Object Version range", identity, position,
+        )
     if not isinstance(token, str) or not _TOKEN.match(token):
         raise ImportRefused(
             UNSUPPORTED_OBJECT_VERSION_REPRESENTATION,
@@ -287,6 +300,138 @@ def native_accepted_at(text: str, identity: str, position: int) -> datetime:
     return instant
 
 
+def _check_structure(bundle: Any, provenance: Any) -> None:
+    """A bundle need not have come through the decoder: establish the shape of
+    every part before any of it is interpreted."""
+    where: list[Any] = [None, None]
+
+    def require(ok: bool, what: str) -> None:
+        if not ok:
+            raise ImportRefused(MALFORMED_ARTIFACT, f"{what} is malformed", *where)
+
+    def optional_text(value: Any) -> bool:
+        return value is None or is_text(value)
+
+    def sequence(value: Any) -> bool:
+        return isinstance(value, (tuple, list))
+
+    def image(value: Any) -> bool:
+        return isinstance(value, Mapping) and is_json_value(dict(value))
+
+    def relationship(value: Any) -> bool:
+        return isinstance(value, ImportRelationship) and all(is_text(part) for part in value.key())
+
+    require(isinstance(bundle, ImportBundle), "bundle")
+    require(sequence(bundle.objects) and sequence(bundle.profiles) and isinstance(bundle.closed, bool), "bundle")
+    require(all(optional_text(v) for v in (
+        bundle.spec_revision, bundle.history_completeness, bundle.history_position_model,
+        bundle.governance_reference_model, bundle.source_implementation)), "bundle declaration")
+    require(provenance is None or (isinstance(provenance, ImportProvenance) and all(optional_text(v) for v in (
+        provenance.artifact_sha256, provenance.source_implementation, provenance.adapter))), "provenance")
+    for obj in bundle.objects:
+        where[:] = [None, None]
+        require(isinstance(obj, ImportObject), "bundle object")
+        require(all(is_text(v) for v in (obj.canonical_identity, obj.type_identity, obj.type_version)), "object identity")
+        where[:] = [obj.canonical_identity, None]
+        require(optional_text(obj.governance_reference), "governance reference")
+        require(image(obj.accepted_state), "accepted state")
+        require(sequence(obj.relationships) and all(relationship(r) for r in obj.relationships), "relationships")
+        require(is_json_value(obj.current_object_version), "current object version")
+        require(sequence(obj.history), "history")
+        for e in obj.history:
+            require(isinstance(e, ImportEntry), "history entry")
+            require(type(e.position) is int and 0 < e.position <= _NATIVE_VERSION_MAX, "history position")
+            where[1] = e.position
+            require(all(is_text(v) for v in (e.effect, e.type_identity, e.type_version)), "history entry")
+            require(is_json_value(e.resulting_object_version), "resulting object version")
+            require(e.post_image is None or image(e.post_image), "post-image")
+            require(e.baseline_relationships is None or (
+                sequence(e.baseline_relationships) and all(relationship(r) for r in e.baseline_relationships)),
+                "baseline relationships")
+            require(e.relationship is None or relationship(e.relationship), "relationship")
+            require(e.effect not in (EFFECT_RELATIONSHIP_ADD, EFFECT_RELATIONSHIP_REMOVE)
+                    or e.relationship is not None, "relationship entry")
+            require(isinstance(e.evidence, ImportEvidence) and all(optional_text(v) for v in (
+                e.evidence.actor, e.evidence.accepted_at, e.evidence.action, e.evidence.source_event_id)), "evidence")
+
+
+def _over(limits: Limits, name: str, what: str, identity: str | None = None) -> ImportRefused:
+    return ImportRefused(
+        IMPORT_LIMIT_EXCEEDED, f"{what} exceed {name} ({getattr(limits, name)})",
+        identity if is_text(identity) else None,
+    )
+
+
+def _check_limits(bundle: Any, limits: Limits) -> None:
+    """Refuse a bundle over a limit, before anything else is done with it. The
+    shape is not established yet, so parts of the wrong shape are passed over
+    here and refused by the structure check. Counts are compared before the
+    lists they bound are walked, and the walk stops at max_bundle_bytes."""
+
+    def items(value: Any):
+        return value if isinstance(value, (tuple, list)) else ()
+
+    objects = items(getattr(bundle, "objects", None))
+    if len(objects) > limits.max_objects:
+        raise _over(limits, "max_objects", "objects in the bundle")
+    remaining = limits.max_bundle_bytes
+    identity = None
+
+    def take(count: int, *values: Any) -> None:
+        nonlocal remaining
+        remaining -= count
+        pending = list(values)
+        while pending and remaining >= 0:
+            value = pending.pop()
+            if isinstance(value, str):
+                # A character is at least one byte; encode only what can fit.
+                remaining -= len(value) if len(value) > remaining else len(value.encode("utf-8", "replace"))
+            elif isinstance(value, Mapping):
+                remaining -= len(value)
+                if remaining >= 0:
+                    pending.extend(value.keys())
+                    pending.extend(value.values())
+            elif isinstance(value, (tuple, list)):
+                remaining -= len(value)
+                if remaining >= 0:
+                    pending.extend(value)
+        if remaining < 0:
+            raise _over(limits, "max_bundle_bytes", "bytes in the bundle", identity)
+
+    def triples(values: Any) -> None:
+        for r in items(values):
+            take(1, *(getattr(r, part, None) for part in ("source", "type", "target")))
+
+    take(0, *(getattr(bundle, name, None) for name in (
+        "spec_revision", "history_completeness", "history_position_model",
+        "governance_reference_model", "source_implementation")))
+    for obj in objects:
+        identity = getattr(obj, "canonical_identity", None)
+        history = items(getattr(obj, "history", None))
+        if len(history) > limits.max_events_per_object:
+            raise _over(limits, "max_events_per_object", "history entries of the object", identity)
+        entries = len(items(getattr(obj, "relationships", None)))
+        for e in history:
+            entries += len(items(getattr(e, "baseline_relationships", None)))
+            entries += getattr(e, "relationship", None) is not None
+        if entries > limits.max_relationship_entries_per_object:
+            raise _over(limits, "max_relationship_entries_per_object",
+                        "relationship entries of the object", identity)
+        take(1, *(getattr(obj, name, None) for name in (
+            "canonical_identity", "type_identity", "type_version", "governance_reference",
+            "current_object_version", "accepted_state")))
+        triples(getattr(obj, "relationships", None))
+        for e in history:
+            evidence = getattr(e, "evidence", None)
+            take(1, *(getattr(e, name, None) for name in (
+                "effect", "type_identity", "type_version", "resulting_object_version", "post_image")),
+                *(getattr(evidence, name, None) for name in (
+                    "actor", "accepted_at", "action", "source_event_id")))
+            triples(getattr(e, "baseline_relationships", None))
+            if getattr(e, "relationship", None) is not None:
+                triples((e.relationship,))
+
+
 class InterchangeImporter:
     def __init__(
         self,
@@ -294,25 +439,44 @@ class InterchangeImporter:
         types: TypeRegistry,
         governance: TypeScopedGovernance | None,
         clock: Clock,
+        policy: PolicyEvaluator | None = None,
+        *,
+        limits: Limits | None = None,
     ) -> None:
+        self._limits = limits or Limits()
+        # Without a configured evaluator the default one applies, so no
+        # constraint or bound is ever skipped.
+        self._policy = policy or CapabilityPolicyEvaluator(clock=clock, store=store)
         self._store = store
         self._types = types
         self._governance = governance
         self._clock = clock
 
     def import_bundle(
-        self, bundle: ImportBundle, *, actor: Actor, provenance: ImportProvenance | None = None
+        self, bundle: ImportBundle, *, actor: Actor, provenance: ImportProvenance | None = None,
+        auth: AuthorizationContext | None = None,
+        current_authority=None,
     ) -> ImportResult:
         if IMPORT_CAPABILITY not in actor.capabilities:
             raise ImportRefused(AUTHORIZATION_DENIED, f"actor {actor.id!r} holds no import grant")
+        _check_limits(bundle, self._limits)
+        # The import record stores the actor beside the bundle's content.
+        if not is_text(actor.id):
+            raise ImportRefused(MALFORMED_ARTIFACT, "importing actor identity is not valid Unicode")
+        _check_structure(bundle, provenance)
         self._check_declarations(bundle)
         if not bundle.objects:
             raise ImportRefused(MALFORMED_ARTIFACT, "bundle contains no objects")
         for obj in bundle.objects:
             self._check_names(obj)
+        # Restoration is governed like any operation: the importer's own
+        # constraints, mandate and application bound it, before the store is read.
+        for obj in bundle.objects:
+            self._authorize(obj, actor, auth)
         identities = [o.canonical_identity for o in bundle.objects]
+        occurrences = Counter(identities)
         for ident in identities:
-            if identities.count(ident) > 1:
+            if occurrences[ident] > 1:
                 raise ImportRefused(DUPLICATE_IDENTITY_IN_BUNDLE, "appears more than once", ident)
         if bundle.closed:
             present = set(identities)
@@ -351,12 +515,19 @@ class InterchangeImporter:
         }
         from governed_objects.persistence.sqlite import IdentityAlreadyExists
 
+        def admit() -> None:
+            """Authority again, in the transaction that writes."""
+            fresh = current_authority() if current_authority is not None else auth
+            for obj in bundle.objects:
+                self._authorize(obj, actor, fresh)
+
         try:
             self._store.restore_imported(
                 [s.obj for s in staged],
                 [e for s in staged for e in s.events],
                 [r for s in staged for r in s.relationships],
                 record,
+                admit=admit,
             )
         except IdentityAlreadyExists as exc:
             raise ImportRefused(
@@ -366,6 +537,23 @@ class InterchangeImporter:
         return ImportResult(import_id=import_id, identities=tuple(identities), evidence_notes=tuple(notes))
 
     # --- checks ------------------------------------------------------------
+
+    def _authorize(self, obj: ImportObject, actor: Actor, auth: AuthorizationContext | None) -> None:
+        """The import grant is a restoration authority of its own: the type's
+        create requirement neither grants nor is needed for it."""
+        try:
+            type_def = self._types.get(obj.type_identity)
+        except KeyError:
+            type_def = ObjectTypeDefinition(kind=obj.type_identity or "unknown")
+        decision = self._policy.evaluate(
+            actor, "import", None, type_def, required_capabilities=[IMPORT_CAPABILITY],
+            application=auth.application if auth else None,
+            mandate=auth.mandate if auth else None,
+            resolved_mandate=auth.resolved_mandate if auth else None,
+            purpose=auth.purpose if auth else None,
+        )
+        if decision.decision != Decision.ALLOW:
+            raise ImportRefused(AUTHORIZATION_DENIED, decision.reason, obj.canonical_identity)
 
     @staticmethod
     def _check_declarations(bundle: ImportBundle) -> None:
@@ -397,6 +585,17 @@ class InterchangeImporter:
         ident = obj.canonical_identity
         if not isinstance(ident, str) or not ident:
             raise ImportRefused(MALFORMED_ARTIFACT, "canonical identity must be a non-empty string")
+        for e in obj.history:
+            if e.effect in POST_IMAGE_EFFECTS and e.post_image is None:
+                raise ImportRefused(MALFORMED_ARTIFACT, f"{e.effect} entry carries no post-image", ident, e.position)
+        for e in obj.history:
+            relational = e.effect in (EFFECT_RELATIONSHIP_ADD, EFFECT_RELATIONSHIP_REMOVE)
+            if ((relational and e.post_image is not None)
+                    or ((relational or e.effect in (EFFECT_STATE_CHANGE, EFFECT_LIFECYCLE_TRANSITION))
+                        and e.baseline_relationships is not None)
+                    or (not relational and e.relationship is not None)):
+                raise ImportRefused(
+                    MALFORMED_ARTIFACT, f"{e.effect} entry carries contradictory content", ident, e.position)
         carried = [(r, None) for r in obj.relationships]
         for e in obj.history:
             carried += [(r, e.position) for r in e.baseline_relationships or ()]
@@ -497,8 +696,9 @@ class InterchangeImporter:
             for r in rels:
                 if r.source != ident:
                     raise ImportRefused(MALFORMED_ARTIFACT, f"{where}: triple source {r.source!r} is not the object", ident, position)
+            occurrences = Counter(keys)
             for k in keys:
-                if keys.count(k) > 1:
+                if occurrences[k] > 1:
                     raise ImportRefused(DUPLICATE_RELATIONSHIP, f"{where}: triple {k} listed more than once", ident, position)
         for e in obj.history:
             if e.relationship is not None and e.relationship.source != ident:

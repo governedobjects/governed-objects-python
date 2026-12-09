@@ -28,6 +28,20 @@ class FieldAccessRule(BaseModel):
     read: list[str] = Field(default_factory=list)
 
 
+def merge_field_access(
+    parent: dict[str, FieldAccessRule], child: dict[str, FieldAccessRule],
+) -> dict[str, FieldAccessRule]:
+    """A reader must meet both rules. A rule that lists no capability admits
+    nobody, and stays that way."""
+    merged = {**parent, **child}
+    for name in parent.keys() & child.keys():
+        first, second = parent[name].read, child[name].read
+        merged[name] = FieldAccessRule(
+            read=list(dict.fromkeys([*first, *second])) if first and second else []
+        )
+    return merged
+
+
 class ObjectTypeDefinition(BaseModel):
     """Declarative definition for a governed object type."""
 
@@ -124,6 +138,14 @@ class ObjectTypeDefinition(BaseModel):
         ):
             raise ValueError(f"{self.kind!r} widens the relationship types of {self.extends!r}")
         return self
+
+    def within_field_access(self, limit: dict[str, FieldAccessRule]) -> ObjectTypeDefinition:
+        """This definition as a subtype of a type with ``limit``: it inherits
+        every rule and may only add restrictions to one."""
+        merged = merge_field_access(limit, self.field_access)
+        if merged == self.field_access:
+            return self
+        return self.model_copy(update={"field_access": merged})
 
     def transition_target(self, current_state: str, action: str) -> str | None:
         state_def = self.states.get(current_state)

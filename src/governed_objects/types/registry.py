@@ -8,7 +8,10 @@ from pathlib import Path
 
 import yaml
 
-from governed_objects.types.schema import ActionDef, FieldAccessRule, FieldSchema, ObjectTypeDefinition, StateDef
+from governed_objects.domain.validation import holds_only_text
+from governed_objects.types.schema import (
+    ActionDef, FieldAccessRule, FieldSchema, ObjectTypeDefinition, StateDef, merge_field_access,
+)
 
 # Python reference-runtime compatibility default — not normative for the specification.
 REFERENCE_RUNTIME_DEFAULT_TYPE_VERSION = "1"
@@ -24,12 +27,18 @@ class TypeRegistry:
 
     def register(self, type_def: ObjectTypeDefinition) -> None:
         """Register or replace a definition. A subtype inherits its parent's
-        relationship types whichever of the two is registered first; a
-        registration that would let any subtype widen them changes nothing."""
+        relationship types and field access rules whichever of the two is
+        registered first; a registration that would let any subtype widen the
+        relationship types changes nothing, as does one holding text that is
+        not valid Unicode."""
+        if not holds_only_text(type_def.model_dump()):
+            raise ValueError("type definition holds text that is not valid Unicode")
         type_def.check_initial_state()
         declared = {**self._declared, type_def.kind: type_def}
         resolved = {
-            kind: definition.within_relationship_types(_inherited_relationship_types(kind, declared))
+            kind: definition.within_relationship_types(
+                _inherited_relationship_types(kind, declared)
+            ).within_field_access(_inherited_field_access(kind, declared))
             for kind, definition in declared.items()
             if type_def.kind in (kind, *_ancestors(kind, declared))
         }
@@ -45,17 +54,14 @@ class TypeRegistry:
         return sorted(self._types)
 
     def is_subtype(self, child_kind: str, ancestor_kind: str) -> bool:
-        if child_kind == ancestor_kind:
-            return True
-        try:
-            child = self.get(child_kind)
-        except KeyError:
-            return False
-        if not child.extends:
-            return False
-        if child.extends == ancestor_kind:
-            return True
-        return self.is_subtype(child.extends, ancestor_kind)
+        seen: set[str] = set()
+        while child_kind != ancestor_kind:
+            child = self._types.get(child_kind)
+            if child is None or not child.extends or child_kind in seen:
+                return False
+            seen.add(child_kind)
+            child_kind = child.extends
+        return True
 
     def subtypes_of(self, ancestor_kind: str) -> list[str]:
         return sorted(
@@ -105,6 +111,13 @@ def _ancestors(kind: str, declared: dict[str, ObjectTypeDefinition]) -> list[str
     return found
 
 
+def _inherited_field_access(kind: str, declared: dict[str, ObjectTypeDefinition]):
+    inherited: dict[str, FieldAccessRule] = {}
+    for ancestor in _ancestors(kind, declared):
+        inherited = merge_field_access(declared[ancestor].field_access, inherited)
+    return inherited
+
+
 def _inherited_relationship_types(kind: str, declared: dict[str, ObjectTypeDefinition]):
     for ancestor in _ancestors(kind, declared):
         value = declared[ancestor].declared_relationship_types()
@@ -128,7 +141,7 @@ def _resolve_type(kind: str, all_raw: dict[str, dict]) -> ObjectTypeDefinition:
         fields = {**parent.fields, **_parse_schema(raw.get("schema") or {})}
         states = {**parent.states, **_parse_states(raw.get("states") or {})}
         actions = {**parent.actions, **_parse_actions(raw.get("actions") or {})}
-        field_access = {**parent.field_access, **_parse_field_access(raw.get("field_access") or {})}
+        field_access = merge_field_access(parent.field_access, _parse_field_access(raw.get("field_access") or {}))
         if "read_requires" in raw:
             read_requires = raw.get("read_requires") or []
         else:

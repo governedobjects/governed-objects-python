@@ -183,6 +183,15 @@ class ObservationStore:
         return dict(row) if row else None
 
     @_connection_locked
+    def latest_review_case(self, object_id: str, field_name: str) -> dict[str, Any] | None:
+        row = self._store._conn.execute(
+            "SELECT * FROM review_cases WHERE object_id = ? AND field_name = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (object_id, field_name),
+        ).fetchone()
+        return dict(row) if row else None
+
+    @_connection_locked
     def resolve_review_case(
         self,
         case_id: str,

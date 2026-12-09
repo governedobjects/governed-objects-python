@@ -103,9 +103,18 @@ def test_one_of_two_scope_edges_cannot_be_removed(rt):
     assert snapshot(rt) == before
 
 
-def test_a_scope_declared_only_in_data_still_resolves(rt):
+def test_a_scope_declared_only_in_data_is_refused_at_creation(rt):
     issue(rt)
-    assert rt.execute(child(scope={'object_ids': ['a']}, targets=[]), actor=DELEGATE).decision == 'ALLOW'
+    refused = rt.execute(child(scope={'object_ids': ['a']}, targets=[]), actor=DELEGATE)
+    assert (refused.decision, refused.deny_reason) == ('DENY', 'RELATIONSHIP_INVALID')
+    assert rt._store.get('kid') is None
+
+
+def test_a_scope_already_stored_only_in_data_still_resolves(rt):
+    issue(rt)
+    assert rt.execute(child(scope={'object_ids': ['a']}, targets=['a']), actor=DELEGATE).decision == 'ALLOW'
+    # As an earlier release could have stored it.
+    rt._store.remove('kid', 'scoped_to', 'a')
     assert rt.mandate_resolver.resolve('kid').scope.object_ids == {'a'}
     assert rt.execute(AddRelationship('kid', 'note', 'x'), actor=DELEGATE).decision == 'ALLOW'
 
