@@ -106,8 +106,10 @@ def test_truthy_list_retained_without_factory_or_extra_defaults(store, monkeypat
     assert runtime._adapters.for_type(KIND) is adapter
     assert runtime._adapters.for_type("adapter.test/Unsupported") is None
     unknown = GovernedObject(id="unsupported", type="adapter.test/Unsupported", state="new")
-    with pytest.raises(KeyError, match="no adapter for type"):
-        runtime._adapters.resolve(unknown)
+    # An unsupported type gets no domain rules, and nothing is added to the list.
+    fallback = runtime._adapters.resolve(unknown)
+    assert fallback is not adapter and supplied == [adapter]
+    assert fallback.validate_transition(unknown, None, "any", None) == (True, [], "")
     assert adapter.calls == []
 
 

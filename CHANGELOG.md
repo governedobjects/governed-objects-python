@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1 (2026-12-11)
+
+### Fixed
+
+- Reading or transitioning an object whose type has no registered adapter raised `KeyError`. It now runs with no domain rules, as create already did. Authorization, lifecycle, read rules and history are unchanged. Queries, related-object lists and traversal, which left such objects out, now include them for requesters who may read them.
+
+Found through an independent review using another AI model.
+
+### README
+
+- The example now shows a read, a refused read and a transition.
+
+### Upgrade notes
+
+- `AdapterRegistry.resolve` no longer raises `KeyError`: for a type with no registered adapter it returns an adapter with no domain rules. `AdapterRegistry.for_type` still returns `None`.
+
 ## 0.4.0 (2026-12-09)
 
 Hardening release: enforcement points, read rules, restoration governance, transactions and resource limits, with property and fuzz testing.

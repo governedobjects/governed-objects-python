@@ -10,14 +10,14 @@ for the normative rules this runtime implements and tests against.
 
 ## Status
 
-Experimental, version 0.4.0, `0.x`. This is not a production product,
+Experimental, version 0.4.1, `0.x`. This is not a production product,
 conformance certification, or interoperability approval. It targets
 specification revision `draft2.2` and self-reports 76/0/2/0 (pass/not
 applicable/not executable/fail) against Core conformance suite 0.3.0 for that revision;
 see the conformance adapter below to reproduce that result yourself. The
 suite's own claim text for that run:
 
-> Implementation "governed-objects-python" version "0.4.0" passes the Governed
+> Implementation "governed-objects-python" version "0.4.1" passes the Governed
 > Objects Conformance Suite 0.3.0 for v0alpha1 draft2.2 Core (self-attested;
 > not certified). Not executed by suite 0.3.0: D22-CON-001, D22-CS4-003.
 > Conditional capabilities claimed: create_with_relationships,
@@ -45,14 +45,15 @@ import package is `governed_objects`. The version is defined once, in
 
 ## Example
 
-Defining a type, creating an actor and an object, and performing one accepted
-and one denied operation:
+Defining a type, then creating, reading and archiving an object, with a
+stranger denied a read and a create. No adapter is registered (`adapters=[]`),
+so the type runs with no domain rules beyond its declaration:
 
 ```python
 from pathlib import Path
 
 from governed_objects.applications.registry import ApplicationRegistry
-from governed_objects.domain.command import CreateObject
+from governed_objects.domain.command import CreateObject, ReadObject, TransitionState
 from governed_objects.domain.models import Actor, ActorType
 from governed_objects.persistence.sqlite import SQLiteStore
 from governed_objects.providers.registry import ProviderRegistry
@@ -64,9 +65,12 @@ from governed_objects.types.schema import FieldSchema, ObjectTypeDefinition
 types = TypeRegistry()
 types.register(ObjectTypeDefinition(
     kind="example.widget", initial_state="active",
-    states={"active": {}},
+    states={"active": {"transitions": {"archive": "archived"}}, "archived": {}},
     fields={"label": FieldSchema(type="string", required=True)},
-    actions={"create": {"requires": ["widget.create"]}},
+    actions={
+        "create": {"requires": ["widget.create"]},
+        "archive": {"requires": ["widget.archive"]},
+    },
     read_requires=["widget.read"],
 ))
 
@@ -77,15 +81,28 @@ runtime = GovernedObjectRuntime.configured(
     application_registry=ApplicationRegistry(),
 )
 
-writer = Actor(id="writer", type=ActorType.SERVICE, capabilities=["widget.create", "widget.read"])
+writer = Actor(id="writer", type=ActorType.SERVICE,
+               capabilities=["widget.create", "widget.read", "widget.archive"])
 result = runtime.execute(CreateObject("w-1", "example.widget", {"label": "first"}), actor=writer)
 print("accepted create:", result.decision, result.object_version)
 # accepted create: ALLOW 1
 
+result = runtime.execute(ReadObject("w-1"), actor=writer)
+print("accepted read:", result.decision, result.data)
+# accepted read: ALLOW {'label': 'first'}
+
 stranger = Actor(id="stranger", type=ActorType.SERVICE)
+result = runtime.execute(ReadObject("w-1"), actor=stranger)
+print("denied read:", result.decision, result.deny_reason)
+# denied read: DENY READ_NOT_AUTHORIZED
+
 result = runtime.execute(CreateObject("w-2", "example.widget", {"label": "second"}), actor=stranger)
 print("denied create:", result.decision, result.deny_reason)
 # denied create: DENY ACTOR_CAPABILITY_MISSING
+
+result = runtime.execute(TransitionState("w-1", "archive"), actor=writer)
+print("accepted transition:", result.decision, result.new_state, result.object_version)
+# accepted transition: ALLOW archived 2
 
 store.close()
 ```
